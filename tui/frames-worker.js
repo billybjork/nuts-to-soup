@@ -9,13 +9,13 @@ export const FRAMES = 24;
 export const GAP = 75; // ms: 24 frames a turn in 1.8s is 33⅓ rpm
 
 // The turntable `S` pixels tall, its arm `t` (0..1) through the side, as an
-// animation of the label turning. Frame 1 is sent whole; each of the others
-// only carries the label's box. The arm is drawn in, and never reaches the
-// label, so it shows in every frame.
-export function render({ id, art, S, t }) {
+// animation of the label turning, shown through placeholders `cols` x `rows`.
+// Frame 1 is sent whole; each of the others only carries the label's box. The
+// arm is drawn in, and never reaches the label, so it shows in every frame.
+export function render({ id, art, S, t, cols, rows }) {
   const base = P.turntable(art, S, t);
   const { moving: m } = P.deckLayout(S);
-  let out = K.transmit(id, base);
+  let out = K.transmit(id, base, cols, rows);
   for (let i = 1; i < FRAMES; i++) {
     const label = P.turnLabelOf(P.crop(base, m.x, m.y, m.w, m.h), art, S, i / FRAMES, m.x, m.y);
     out += K.frame(id, label, m.x, m.y, GAP);

@@ -1,20 +1,19 @@
 // Images in the TUI, when the terminal speaks the kitty graphics protocol.
 //
-// Most images are shown with Unicode placeholders (<Img>), so Ink treats them
-// as text. Images that overlap others are overlays, placed at a screen
-// position after each frame Ink writes. Everything here no-ops gracefully:
-// without graphics, `gfx` is null and the views fall back to text.
+// Every image is shown with Unicode placeholders (<Img>), so Ink treats it as
+// text: nothing is placed at a screen position, and nothing has to be written
+// alongside Ink's frames. The header's blurred backdrop is cell backgrounds
+// (backdrop()), not an image. Everything here no-ops gracefully: without
+// graphics, `gfx` is null and the views fall back to text.
 import { Worker } from 'node:worker_threads';
 import React, { createContext, useContext, useEffect, useSyncExternalStore } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import * as K from './kitty.js';
 import { createArt } from './art.js';
-import { accent, hex } from './pixels.js';
+import { accent, hex, blur, cover, darken, resample } from './pixels.js';
 
 const ui = htm.bind(React.createElement);
-const BSU = '\x1b[?2026h';
-const ESU = '\x1b[?2026l';
 const ESC = '\x1b';
 const DA1 = new RegExp(`${ESC}\\[\\?[\\d;]*c`); // primary device attributes
 const CELL = new RegExp(`${ESC}\\[6;(\\d+);(\\d+)t`); // cell size, height;width
@@ -68,15 +67,14 @@ export class Gfx {
     this.nextId = 1;
     this.images = new Map(); // key -> { id, ready, failed, used, cols, rows }
     this.families = new Map(); // family -> { shown: last ready entry, latest: key last asked for }
-    this.slots = new Map(); // name -> { id, sig }
-    this.overlays = new Map(); // name -> [{ id, pid, row, col, cols, rows, z }]
-    this.pids = new Map();
-    this.gone = '';
+    this.blurs = new Map(); // url -> blurred cover, or null while it's made
     this.version = 0;
     this.listeners = new Set();
     this.turn = 0;
     this.jobs = new Map();
     this.settle = 150; // ms a family's new version waits, while it keeps changing
+    this.now = Date.now();
+    this.linger = 1000; // ms an image stays after its last use, so Ink's frame without it lands first
   }
 
   // Cells for a square `rows` tall, and the pixels for a box of cells.
@@ -119,7 +117,7 @@ export class Gfx {
           .then(make)
           .then((img) => {
             if (this.images.get(key) !== e) return;
-            this.write(K.transmit(e.id, img) + K.virtual(e.id, cols, rows));
+            this.write(K.transmit(e.id, img, cols, rows));
             e.bytes = img.w * img.h * 4;
             e.ready = true;
             if (family) {
@@ -141,30 +139,19 @@ export class Gfx {
         start();
       }
     }
-    e.used = this.turn;
+    this.touch(e);
     if (!e.ready && fam?.shown && !fam.shown.freed) return this.keep(fam.shown);
     return e;
   }
 
-  // An image whose pixels change in place (a timeline): made now, and sent
-  // again whenever `sig` changes.
-  slot(name, cols, rows, sig, make) {
-    let e = this.slots.get(name);
-    if (!e) this.slots.set(name, (e = { id: this.id() }));
-    if (e.sig !== sig) {
-      e.sig = sig;
-      const img = make();
-      // Sending it again drops its direct placements: put them back, in the
-      // same synchronized update so it never shows without them.
-      this.write(BSU + K.transmit(e.id, img) + K.virtual(e.id, cols, rows) + this.placements() + ESU);
-      e.bytes = img.w * img.h * 4;
-    }
-    return { id: e.id, ready: true };
+  touch(e) {
+    e.used = this.turn;
+    e.at = this.now;
   }
 
   // Marks an entry this render still shows, so sweep() keeps it.
   keep(e) {
-    if (e) e.used = this.turn;
+    if (e) this.touch(e);
     return e;
   }
 
@@ -177,10 +164,10 @@ export class Gfx {
       this.images.set(key, e);
       this.art
         .image(job.url, 400)
-        .then((art) => this.work({ ...job, id: e.id, art }))
+        .then((art) => this.work({ ...job, id: e.id, art, cols: cells.cols, rows: cells.rows }))
         .then(({ out, bytes }) => {
           if (this.images.get(key) !== e) return;
-          this.write(out + K.virtual(e.id, cells.cols, cells.rows));
+          this.write(out);
           e.bytes = bytes;
           e.ready = true;
           this.changed();
@@ -190,7 +177,7 @@ export class Gfx {
           this.changed();
         });
     }
-    e.used = this.turn;
+    this.touch(e);
     return e;
   }
 
@@ -221,82 +208,56 @@ export class Gfx {
     });
   }
 
-  // Overlays: images at fixed screen positions, re-placed after every frame.
-  overlay(name, list) {
-    const old = this.overlays.get(name) || [];
-    const next = (list || []).map((o, i) => {
-      const k = `${name}:${o.key ?? i}`;
-      if (!this.pids.has(k)) this.pids.set(k, this.pids.size + 1);
-      return { ...o, pid: this.pids.get(k) };
-    });
-    for (const o of old)
-      if (!next.some((n) => n.id === o.id && n.pid === o.pid)) this.gone += K.unplace(o.id, o.pid);
-    if (next.length) this.overlays.set(name, next);
-    else this.overlays.delete(name);
-    // Placed now: Ink only writes when its text changes, which may be never
-    // while paused. In one synchronized update, so nothing shows half-moved.
-    if (JSON.stringify(old) !== JSON.stringify(next)) this.write(BSU + this.placements() + ESU);
-  }
-
-  placements() {
-    let s = this.gone;
-    this.gone = '';
-    if (!this.overlays.size) return s;
-    s += '\x1b7';
-    for (const list of this.overlays.values())
-      for (const o of list) s += `\x1b[${o.row};${o.col}H` + K.place(o.id, o.pid, o.cols, o.rows, o.z);
-    return s + '\x1b8';
-  }
-
-  // Wraps stdout.write so overlays land in the same synchronized update as
-  // each frame Ink writes. Returns the original write, for protocol output.
-  hook(stdout) {
-    const write = stdout.write.bind(stdout);
-    let inSync = false;
-    stdout.write = (chunk, ...rest) => {
-      if (typeof chunk !== 'string' || (!this.overlays.size && !this.gone)) return write(chunk, ...rest);
-      if (chunk === BSU) {
-        inSync = true;
-        return write(chunk, ...rest);
-      }
-      if (chunk.endsWith(ESU)) {
-        inSync = false;
-        return write(chunk.slice(0, -ESU.length) + this.placements() + ESU, ...rest);
-      }
-      return write(inSync ? chunk : chunk + this.placements(), ...rest);
-    };
-    // Ink clears the screen on a resize before it starts its synchronized
-    // frame, which would show blank for a moment: hold the screen from the
-    // resize until Ink's frame ends it (or a moment passes).
-    let held = null;
-    const onResize = () => {
-      if (!held) write(BSU);
-      clearTimeout(held);
-      held = setTimeout(() => {
-        held = null;
-        write(ESU);
-      }, 100);
-    };
-    stdout.prependListener?.('resize', onResize);
-    this.unhook = () => {
-      stdout.write = write;
-      stdout.off?.('resize', onResize);
-      clearTimeout(held);
-    };
-    return write;
+  // The cover, blurred and dimmed, as a background color for each of `cols`
+  // x `rows` cells (rows of [r, g, b]), or null until the cover is in. A blur
+  // that heavy has no detail finer than a cell, so cells lose nothing, and
+  // text sits on it with no image under or over it.
+  backdrop(url, cols, rows) {
+    if (!url) return null;
+    if (!this.blurs.has(url)) {
+      if (this.blurs.size >= 16) this.blurs.delete(this.blurs.keys().next().value);
+      this.blurs.set(url, null);
+      this.art
+        .image(url, 400)
+        .then((art) => {
+          this.blurs.set(url, darken(blur(cover(art, 96, 96), 6), 0.3));
+          this.changed();
+        })
+        .catch(() => {});
+    }
+    const img = this.blurs.get(url);
+    if (!img) return null;
+    const key = `${url}:${cols}x${rows}`;
+    if (this.grid?.key === key) return this.grid.cells;
+    // Cells are taller than they are wide: crop the cover to the box's shape
+    // in pixels, then take a color per cell.
+    let sw = img.w;
+    let sh = img.h;
+    const aspect = (cols * this.cw) / (rows * this.ch);
+    if (sw / sh > aspect) sw = sh * aspect;
+    else sh = sw / aspect;
+    const px = resample(img, (img.w - sw) / 2, (img.h - sh) / 2, sw, sh, cols, rows).data;
+    const cells = [];
+    for (let r = 0; r < rows; r++) {
+      const row = [];
+      for (let c = 0; c < cols; c++) row.push([...px.subarray((r * cols + c) * 4, (r * cols + c) * 4 + 3)]);
+      cells.push(row);
+    }
+    this.grid = { key, cells };
+    return cells;
   }
 
   // Called once per render: frees the images the last few renders didn't
   // use, oldest first, while there are too many or they take too much of
   // the terminal's image memory (Rex evicts past about 128 MB).
   // Versions a family has replaced go as soon as nothing shows them.
-  sweep({ limit = 250, budget = 48e6 } = {}) {
+  sweep({ limit = 250, budget = 48e6, now = Date.now() } = {}) {
     this.turn++;
-    const all = [...this.images.values(), ...this.slots.values()];
-    let bytes = all.reduce((n, e) => n + (e.bytes || 0), 0);
+    this.now = now;
+    let bytes = [...this.images.values()].reduce((n, e) => n + (e.bytes || 0), 0);
     let count = this.images.size;
     const stale = [...this.images]
-      .filter(([, e]) => e.used < this.turn - 2)
+      .filter(([, e]) => e.used < this.turn - 2 && now - (e.at ?? 0) >= this.linger)
       .sort((a, b) => (b[1].superseded ? 1 : 0) - (a[1].superseded ? 1 : 0) || a[1].used - b[1].used);
     let out = '';
     for (const [key, e] of stale) {
@@ -310,21 +271,10 @@ export class Gfx {
     if (out) this.write(out);
   }
 
-  // Frees an entry now (a turntable step that a newer one has replaced).
-  drop(key) {
-    const e = this.images.get(key);
-    if (!e) return;
-    this.images.delete(key);
-    e.freed = true;
-    if (e.ready || e.spinning !== undefined) this.write(K.free(e.id));
-  }
-
   dispose() {
     let out = '';
     for (const e of this.images.values()) out += K.free(e.id);
-    for (const e of this.slots.values()) out += K.free(e.id);
     this.write(out);
-    this.unhook?.();
     this.worker?.terminate();
   }
 }

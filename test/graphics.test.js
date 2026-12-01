@@ -30,14 +30,25 @@ const marks = (await import('../tui/diacritics.js')).default.map((c) => String.f
 
 // --- kitty ------------------------------------------------------------------------
 
-test('images go out zlib-compressed in chunks of 4096, and come back intact', () => {
+test('images go out zlib-compressed in chunks of 4096, sent and shown by one command', () => {
   const img = P.blank(97, 61);
   img.data.set(crypto.randomBytes(img.data.length)); // incompressible, so it takes several chunks
-  const cmds = commands(K.transmit(42, img));
+  const cmds = commands(K.transmit(42, img, 9, 3));
   assert.ok(cmds.length > 1);
   assert.deepEqual(
-    [cmds[0].a, cmds[0].f, cmds[0].o, cmds[0].i, cmds[0].s, cmds[0].v, cmds[0].q],
-    ['t', '32', 'z', '42', '97', '61', '2'],
+    [
+      cmds[0].a,
+      cmds[0].U,
+      cmds[0].c,
+      cmds[0].r,
+      cmds[0].f,
+      cmds[0].o,
+      cmds[0].i,
+      cmds[0].s,
+      cmds[0].v,
+      cmds[0].q,
+    ],
+    ['T', '1', '9', '3', '32', 'z', '42', '97', '61', '2'],
   );
   assert.ok(cmds.every((c, i) => c.m === (i < cmds.length - 1 ? '1' : '0')));
   assert.ok(cmds.every((c) => c.data.length <= 4096 && c.q === '2'));
@@ -55,16 +66,25 @@ test('placeholder cells carry the image id in their color and their row and colu
     assert.equal(body, [0, 1, 2].map((c) => PLACEHOLDER + marks[r] + marks[c]).join(''));
   }
   assert.equal(K.MAX_CELLS, 297);
+  // With a background per cell, which shows through transparent pixels.
+  const [painted] = K.cells(id, 2, 1, (r, c) => `\x1b[48;2;${c};0;0m`);
+  assert.equal(
+    painted,
+    `\x1b[38;2;1;162;179m\x1b[48;2;0;0;0m${PLACEHOLDER + marks[0] + marks[0]}\x1b[48;2;1;0;0m${PLACEHOLDER + marks[0] + marks[1]}\x1b[39;49m`,
+  );
 });
 
 test("the turntable's frames only carry the label, which is all that turns", () => {
   const art = P.blank(40, 40, [200, 40, 40, 255]);
   const S = 120;
-  const { out, bytes } = render({ id: 9, art, S, t: 0.5 });
+  const { out, bytes } = render({ id: 9, art, S, t: 0.5, cols: 8, rows: 6 });
   const cmds = commands(out).filter((c) => c.a);
   const L = P.deckLayout(S);
   const frames = cmds.filter((c) => c.a === 'f');
-  assert.deepEqual([cmds[0].a, cmds[0].s, cmds[0].v], ['t', String(L.w), String(L.h)]);
+  assert.deepEqual(
+    [cmds[0].a, cmds[0].U, cmds[0].c, cmds[0].r, cmds[0].s, cmds[0].v],
+    ['T', '1', '8', '6', String(L.w), String(L.h)],
+  );
   assert.equal(frames.length, FRAMES - 1);
   for (const f of frames)
     assert.deepEqual(
@@ -222,54 +242,6 @@ test('the limiter never runs more than n jobs at once', async () => {
 
 // --- graphics runtime -----------------------------------------------------------------
 
-function fakeStdout() {
-  const out = [];
-  return { out, write: (chunk) => out.push(chunk) && true };
-}
-
-test("overlays go up at once, are re-placed inside each of Ink's frames, and come down once", () => {
-  const stdout = fakeStdout();
-  const gfx = new Gfx({ cw: 10, ch: 20, write: null, art: {} });
-  gfx.write = gfx.hook(stdout);
-  stdout.write('plain'); // nothing to place yet
-  assert.deepEqual(stdout.out, ['plain']);
-  const place = /^\x1b7\x1b\[3;1H\x1b_Ga=p,q=2,i=5,p=1,c=80,r=6,z=-1,C=1\x1b\\\x1b8$/; // eslint-disable-line no-control-regex
-  gfx.overlay('backdrop', [{ id: 5, row: 3, col: 1, cols: 80, rows: 6, z: -1 }]);
-  // without waiting for Ink, in a synchronized update of its own
-  assert.ok(stdout.out[1].startsWith('\x1b[?2026h') && stdout.out[1].endsWith('\x1b[?2026l'));
-  assert.match(stdout.out[1].slice(8, -8), place);
-  gfx.overlay('backdrop', [{ id: 5, row: 3, col: 1, cols: 80, rows: 6, z: -1 }]);
-  assert.equal(stdout.out.length, 2, 'unchanged, so not sent again');
-  stdout.write('\x1b[?2026h');
-  stdout.write('frame');
-  stdout.write('\x1b[?2026l');
-  assert.deepEqual(stdout.out.slice(2, 4), ['\x1b[?2026h', 'frame']);
-  assert.ok(stdout.out[4].endsWith('\x1b[?2026l'));
-  assert.match(stdout.out[4].slice(0, -'\x1b[?2026l'.length), place);
-  stdout.write('unsynced');
-  assert.match(stdout.out[5], /^unsynced\x1b7/); // eslint-disable-line no-control-regex
-
-  gfx.overlay('backdrop', null);
-  assert.equal(stdout.out[6], '\x1b[?2026h\x1b_Ga=d,d=i,q=2,i=5,p=1\x1b\\\x1b[?2026l');
-  stdout.write('after');
-  assert.equal(stdout.out[7], 'after');
-});
-
-test('a timeline sent again is placed again, since sending drops its placements', () => {
-  const stdout = fakeStdout();
-  const gfx = new Gfx({ cw: 10, ch: 20, write: null, art: {} });
-  gfx.write = gfx.hook(stdout);
-  const img = () => ({ w: 4, h: 2, data: new Uint8ClampedArray(32) });
-  const tl = gfx.slot('now', 4, 1, 'a', img);
-  gfx.overlay('header', [{ id: tl.id, row: 7, col: 20, cols: 4, rows: 1, z: 1 }]);
-  const n = stdout.out.length;
-  gfx.slot('now', 4, 1, 'a', img);
-  assert.equal(stdout.out.length, n, 'unchanged, so not sent');
-  gfx.slot('now', 4, 1, 'b', img);
-  const sent = stdout.out.slice(n).join('');
-  assert.ok(sent.indexOf(`a=t,q=2,f=32,i=${tl.id}`) < sent.indexOf(`a=p,q=2,i=${tl.id},p=1,c=4,r=1,z=1`));
-});
-
 test('an image is sent once when ready, and freed when no render has used it for a while', async () => {
   const sent = [];
   const gfx = new Gfx({ cw: 10, ch: 20, write: (s) => sent.push(s), art: {} });
@@ -286,10 +258,9 @@ test('an image is sent once when ready, and freed when no render has used it for
   assert.equal(changed, 1);
   const cmds = commands(sent.join(''));
   assert.deepEqual(
-    cmds.filter((c) => c.a).map((c) => c.a + c.i),
-    [`t${a.id}`, `p${a.id}`],
+    cmds.filter((c) => c.a).map((c) => [c.a, c.i, c.U, c.c, c.r]),
+    [['T', String(a.id), '1', '2', '1']],
   );
-  assert.equal(cmds.find((c) => c.a === 'p').U, '1');
 
   const failed = gfx.image('broken', 1, 1, async () => {
     throw new Error('no');
@@ -298,7 +269,12 @@ test('an image is sent once when ready, and freed when no render has used it for
   assert.equal(failed.failed, true);
 
   sent.length = 0;
-  for (let i = 0; i < 4; i++) gfx.sweep({ limit: 1 }); // 'a' unused for several renders
+  const t = Date.now();
+  // Unused for several renders, but only just: Ink may not have drawn the
+  // frame without it yet, so it stays a moment.
+  for (let i = 0; i < 4; i++) gfx.sweep({ limit: 1, now: t + 10 });
+  assert.equal(sent.join(''), '');
+  gfx.sweep({ limit: 1, now: t + 2000 });
   assert.match(sent.join(''), new RegExp(`a=d,d=I,q=2,i=(${a.id}|${failed.id})`));
   assert.equal(gfx.images.size, 1);
 });
@@ -328,7 +304,7 @@ test("a family's last version stands in until the next is ready, which waits out
   sent.length = 0;
   for (let i = 0; i < 4; i++) {
     gfx.image('bd:x:6x1', 6, 1, make('again'), 'bd:x');
-    gfx.sweep();
+    gfx.sweep({ now: Date.now() + 2000 });
   }
   assert.match(sent.join(''), new RegExp(`a=d,d=I,q=2,i=${small.id}\\b`));
   assert.ok(!sent.join('').includes(`i=${big.id},`));

@@ -95,6 +95,8 @@ It takes the mouse too: click a button, a tab, or a queue card (for its menu); c
 
 In terminals with the kitty graphics protocol (Rex, kitty, Ghostty) it also shows pictures: a small turntable in the header that turns while the episode plays, with the tonearm following progress over a blurred backdrop of the cover; a timeline with a block per track; cover thumbnails in the queue and Tracks lists, with a preview column when the terminal is wide; Hosts as a grid of covers; and an accent color taken from the cover. `D` switches the lists between thumbnail rows and denser one-line rows. The TUI asks the terminal whether it supports graphics when it starts, and leaves them off inside tmux and screen. `NTS_GRAPHICS=0 nts tui` turns them off. Covers are cached in `~/Library/Caches/nuts-to-soup/art`.
 
+Every picture is drawn with the protocol's Unicode placeholders: ordinary cells that the TUI lays out like text, each image sent once by a single command (`a=T,U=1`) and freed a moment after the last frame that shows it. The backdrop is a background color per cell, taken from the blurred cover, so text sits on it with no image underneath. The TUI never places an image at a screen position: Rex loses bytes from its input when placements of different images arrive in bursts, which printed fragments of the commands on screen and dropped images. On a resize it clears the screen and draws the next frame whole, since Ink otherwise redraws only the lines it thinks changed.
+
 ### Rex
 
 [`tui/rex/init.lua`](tui/rex/init.lua) is an example [Rex](https://www.superlogical.com/rex) config. Copy it into `~/.config/rex/init.lua` (or `require` it from there) and run `rex config reload`. It adds five Rex actions. These run inside Rex, not in a shell: pick them from the command palette (type "NTS"), or run `rex do nts_toggle` and so on. Each runs the `nts` command in the last column, which you can also type in any terminal.
@@ -143,6 +145,8 @@ command on pushes and pull requests. `npm run format` applies formatting;
 `npm run test:coverage` reports imported-module coverage (the simulated content
 script and panel are executed dynamically and are not included in that report). Dependencies are development-only;
 Chrome still loads the source files directly without a build step.
+
+The TUI's tests run the real app on a model terminal ([`tui/harness.js`](tui/harness.js): xterm's emulator plus a kitty graphics interpreter) and drive it hard, with keys, clicks, the wheel, resizes and state changes. They fail if its output breaks a rule a real terminal depends on: a placement, a malformed or cut-short graphics command, a placeholder for an image the terminal no longer has, protocol text in the cells, or a screen that differs from Ink's own record of its last frame. To look at the TUI without a terminal, `node tui/harness.js [--size 120x40] [--state FILE] STEP...` runs it against a made-up library (or a saved state, fetching real covers) and writes a PNG of the screen at the start and after each step, through headless Chrome. Steps are keys (`down`, `enter`, `2`, ...), `click:X,Y`, `wheel:X,Y,1`, `resize:100x30` and `wait:MS`; links it would open are only listed.
 
 Tests cover ranking, API normalization, malformed storage, message validation,
 concurrent sync, stale playback reports, command failures, and content-script

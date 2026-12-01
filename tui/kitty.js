@@ -1,9 +1,11 @@
-// The kitty graphics protocol, the parts the TUI uses. Images are sent once as
-// zlib'd RGBA and mostly shown through Unicode placeholders: ordinary text
-// cells that Ink lays out, scrolls and erases like any other character. The
-// images in the header (the backdrop, and the turntable and timeline on it)
-// are placed directly at a screen position: Rex draws a placed image over
-// placeholder cells whatever its z.
+// The kitty graphics protocol, the parts the TUI uses. Every image is shown
+// through Unicode placeholders: ordinary text cells that Ink lays out, scrolls
+// and erases like any other character. An image goes out once, in a single
+// command that sends it and sets up its placeholders (`a=T,U=1`), and is freed
+// when nothing shows it. The TUI never places an image at a screen position:
+// Rex loses bytes from its input when placements of different images come in
+// bursts (seen 2026-11-30: the tails of our commands printed as text, images
+// lost), and placeholders need no re-placing as the screen changes.
 // https://sw.kovidgoyal.net/kitty/graphics-protocol/
 import zlib from 'node:zlib';
 import DIACRITICS from './diacritics.js';
@@ -26,15 +28,10 @@ function chunked(ctrl, raw) {
   return out;
 }
 
-export const transmit = (id, img) => chunked(`a=t,q=2,f=32,i=${id},s=${img.w},v=${img.h}`, bytes(img));
-
-// A virtual placement: the image shows wherever its placeholder cells are.
-export const virtual = (id, cols, rows) => apc(`a=p,U=1,q=2,i=${id},c=${cols},r=${rows}`);
-
-// A placement at the cursor that leaves the cursor where it was.
-export const place = (id, pid, cols, rows, z) =>
-  apc(`a=p,q=2,i=${id},p=${pid},c=${cols},r=${rows},z=${z},C=1`);
-export const unplace = (id, pid) => apc(`a=d,d=i,q=2,i=${id},p=${pid}`);
+// Sends an image and shows it wherever its placeholder cells are, `cols` x
+// `rows` cells. Sending an id again replaces the image.
+export const transmit = (id, img, cols, rows) =>
+  chunked(`a=T,U=1,q=2,f=32,i=${id},s=${img.w},v=${img.h},c=${cols},r=${rows}`, bytes(img));
 export const free = (id) => apc(`a=d,d=I,q=2,i=${id}`);
 
 // Animation. Each extra frame starts as a copy of frame 1 with `img` pasted
@@ -55,12 +52,14 @@ const marks = DIACRITICS.map((c) => String.fromCodePoint(c));
 export const idColor = (id) => `\x1b[38;2;${(id >> 16) & 255};${(id >> 8) & 255};${id & 255}m`;
 
 // One string per row: `cols` placeholder cells, each naming its row and column.
-export function cells(id, cols, rows) {
+// `bg(row, col)`, if given, returns an SGR background for each cell, which
+// shows through the image's transparent pixels.
+export function cells(id, cols, rows, bg) {
   const out = [];
   for (let r = 0; r < rows; r++) {
     let s = idColor(id);
-    for (let c = 0; c < cols; c++) s += PLACEHOLDER + marks[r] + marks[c];
-    out.push(s + '\x1b[39m');
+    for (let c = 0; c < cols; c++) s += (bg ? bg(r, c) : '') + PLACEHOLDER + marks[r] + marks[c];
+    out.push(s + (bg ? '\x1b[39;49m' : '\x1b[39m'));
   }
   return out;
 }

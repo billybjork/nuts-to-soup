@@ -33,6 +33,13 @@ import {
 } from './views.js';
 
 const ui = htm.bind(React.createElement);
+// Ink's instances by stdout, to start its frames afresh after a resize. Not
+// part of its API: without it, redrawOnResize() only holds the screen.
+const inks = await import(new URL('./node_modules/ink/build/instances.js', import.meta.url))
+  .then((m) => m.default)
+  .catch(() => null);
+const BSU = '\x1b[?2026h';
+const ESU = '\x1b[?2026l';
 
 // Hosts without graphics: the list the TUI always had.
 function hostLines(s, focus, active, act) {
@@ -65,7 +72,11 @@ function hostLines(s, focus, active, act) {
   ];
 }
 
-export function App({ initial }) {
+// Opens a page in the browser. The harness passes its own, so a scripted click
+// never opens a real tab.
+const openUrl = (url, done) => execFile('open', [url], done);
+
+export function App({ initial, opener = openUrl }) {
   const { exit } = useApp();
   const gfx = useGfx();
   const { columns, rows } = useWindowSize();
@@ -245,7 +256,7 @@ export function App({ initial }) {
   }
   function open(t) {
     const url = urlFor(t);
-    if (url) execFile('open', [url], (error) => error && setToast(`Couldn't open ${url}`));
+    if (url) opener(url, (error) => error && setToast(`Couldn't open ${url}`));
   }
   const focused = () =>
     zone === 'transport'
@@ -377,7 +388,10 @@ export function App({ initial }) {
       ${side || sideT}
     <//>`;
   }
-  return ui`<${Act.Provider} value=${act}><${Box} flexDirection="column" width=${columns} height=${rows}>
+  // The terminal's width, clipped: on a resize Ink draws the tree it has at
+  // once, before this renders for the new size, and a line wider than the
+  // terminal would wrap, scroll the screen, and throw every later frame off.
+  return ui`<${Act.Provider} value=${act}><${Box} flexDirection="column" width="100%" height=${rows} overflow="hidden">
     <${Tabs} view=${view} count=${s ? queuedCount(s) : 0} />
     <${Text}> <//>
     <${Now} gfx=${gfx} s=${s} v=${v} width=${columns} transport=${{ button, active: !active }} />
@@ -391,32 +405,77 @@ export function App({ initial }) {
   <//><//>`;
 }
 
-export async function runTui() {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('nts tui needs a terminal');
-  const cells = await detect();
-  const client = await connect();
-  await client.subscribe();
-  let gfx = null;
-  if (cells) {
-    gfx = new Gfx({ ...cells, write: null });
-    gfx.write = gfx.hook(process.stdout);
-  }
+// Ink draws incrementally: it rewrites only what changed since its last
+// frame, which assumes the terminal still shows that frame. A resize breaks
+// that (lines wrap or reflow, the screen scrolls), and every frame after it
+// would land a little wrong: stale text, and placeholders for images long
+// freed. So on a resize the screen is cleared, Ink forgets its last frame and
+// draws the next one whole, and the screen is held in a synchronized update
+// until it has (or a moment passes). Returns a function that stops it.
+export function redrawOnResize(stdout = process.stdout) {
+  let held = null;
+  const onResize = () => {
+    if (!held) stdout.write(BSU);
+    stdout.write('\x1b[H\x1b[2J');
+    const ink = inks?.get(stdout);
+    if (ink?.log?.reset) {
+      ink.log.reset();
+      ink.lastOutput = '';
+      ink.lastOutputToRender = '';
+      ink.lastOutputHeight = 0;
+    }
+    clearTimeout(held);
+    held = setTimeout(() => {
+      held = null;
+      stdout.write(ESU);
+    }, 100);
+  };
+  // Before Ink's own listener, which draws at once.
+  stdout.prependListener('resize', onResize);
+  return () => {
+    stdout.off('resize', onResize);
+    clearTimeout(held);
+  };
+}
+
+// Puts the app on a terminal: raw mode, mouse reports, and Ink's frames.
+// The harness mounts it the same way on a terminal of its own. Returns Ink's
+// instance and a function that hands the terminal back.
+export function mount({ client, gfx, stdin = process.stdin, stdout = process.stdout, opener, ...options }) {
   // Ink asks the terminal about the kitty keyboard protocol before it turns
   // off echo, so the reply would land on screen as text. Turn it off first.
-  process.stdin.setRawMode(true);
-  const unmouse = hookMouse();
-  const app = render(ui`<${GfxProvider} gfx=${gfx}><${App} initial=${client} /><//>`, {
+  stdin.setRawMode(true);
+  const unmouse = hookMouse({ stdin, stdout });
+  const unhold = redrawOnResize(stdout);
+  const app = render(ui`<${GfxProvider} gfx=${gfx}><${App} initial=${client} opener=${opener} /><//>`, {
+    stdin,
+    stdout,
     alternateScreen: true,
     // Rewrites only the lines that changed: the clock ticking doesn't redraw
     // every cover.
     incrementalRendering: true,
     kittyKeyboard: { mode: 'auto' },
     exitOnCtrlC: false,
+    ...options,
   });
+  const release = () => {
+    unmouse();
+    unhold();
+    gfx?.dispose();
+  };
+  return { app, release };
+}
+
+export async function runTui() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('nts tui needs a terminal');
+  const cells = await detect();
+  const client = await connect();
+  await client.subscribe();
+  const gfx = cells && new Gfx({ ...cells, write: (s) => process.stdout.write(s) });
+  const { app, release } = mount({ client, gfx });
   try {
     await app.waitUntilExit();
   } finally {
-    unmouse();
-    gfx?.dispose();
+    release();
   }
 }

@@ -15,7 +15,9 @@ import {
   trackName,
   livePosition,
 } from '../lib/view.js';
+import stringWidth from 'string-width';
 import { Img, useAccent } from './graphics.js';
+import * as K from './kitty.js';
 import { BUTTONS, MENU } from './keys.js';
 import { Hit } from './mouse.js';
 import { NTS } from '../lib/nts.js';
@@ -26,7 +28,6 @@ const GREEN = [90, 200, 120];
 const rgbOf = (color) =>
   /^#[0-9a-f]{6}$/i.test(color) ? [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)) : GREEN;
 export const HEADER_ROWS = 6; // the header's height with graphics; 3 without
-export const TOP = 3; // the screen row views start on, below the tabs and a gap
 
 // What a click does: the app passes act(target, event), and the views name
 // what was clicked ({ type: 'card', i }, { type: 'tab', view }, ...).
@@ -81,34 +82,56 @@ function thumbImage(gfx, ep, rows, pct = 0) {
   ];
 }
 
-const backdropImage = (gfx, url, cols, rows) =>
-  gfx.image(
-    `bd:${url}:${cols}x${rows}`,
-    cols,
-    rows,
-    async () => {
-      // Blurred, so a quarter of the resolution is plenty; the terminal scales it.
-      const [w, h] = gfx.px(cols, rows).map((n) => Math.max(8, Math.round(n / 4)));
-      return P.darken(P.blur(P.cover(await gfx.art.image(url, 400), w, h), 15), 0.3);
-    },
-    `bd:${url}`,
-  );
-
-// Places `e` under the text at a fixed spot while this component is mounted.
-function useOverlay(gfx, name, list) {
-  const sig = JSON.stringify(list);
-  useEffect(() => {
-    gfx?.overlay(name, list);
-  }, [gfx, name, sig]);
-  useEffect(() => () => gfx?.overlay(name, null), [gfx, name]);
-}
-
+// A strip with a block per track that lights up as the episode plays. Each
+// step of the playhead is a new version of the image, swapped in once drawn.
 function timelineImage(gfx, name, cols, rows, { ep, dur, pos, color, focus = -1 }) {
   const [w, h] = gfx.px(cols, rows);
   const head = dur > 0 ? Math.round((pos / dur) * w) : 0;
-  return gfx.slot(name, cols, rows, `${ep.alias}:${cols}x${rows}:${head}:${color}:${focus}:${dur}`, () =>
-    P.timeline(w, h, { dur, pos, tracks: ep.tracks || [], color: rgbOf(color), focus }),
+  return gfx.image(
+    `tl:${name}:${ep.alias}:${cols}x${rows}:${head}:${color}:${focus}:${dur}`,
+    cols,
+    rows,
+    () => P.timeline(w, h, { dur, pos, tracks: ep.tracks || [], color: rgbOf(color), focus }),
+    `tl:${name}`,
   );
+}
+
+// --- painting on the backdrop ------------------------------------------------------
+
+const graphemes = new Intl.Segmenter();
+
+// `text` fitted to `w` cells: cut with an ellipsis, or padded with spaces.
+// Returns [grapheme, width] pairs.
+export function fit(text, w) {
+  const out = [];
+  let used = 0;
+  for (const { segment } of graphemes.segment(String(text))) {
+    const cw = stringWidth(segment);
+    if (used + cw > w) {
+      while (out.length && used + 1 > w) used -= out.pop()[1];
+      if (w > 0) out.push(['…', 1]);
+      used += w > 0 ? 1 : 0;
+      break;
+    }
+    out.push([segment, cw]);
+    used += cw;
+  }
+  while (used < w) (out.push([' ', 1]), used++);
+  return out;
+}
+
+const bgOf = ([r, g, b]) => `\x1b[48;2;${r};${g};${b}m`;
+
+// `text` in `w` cells starting at column `x` of row `y`, each cell on its
+// color from `bd` (rows of [r, g, b]), or plain without one.
+export function paint(text, x, y, w, bd) {
+  let s = '';
+  let col = x;
+  for (const [g, cw] of fit(text, w)) {
+    s += (bd?.[y]?.[col] ? bgOf(bd[y][col]) : '') + g;
+    col += cw;
+  }
+  return bd ? s + '\x1b[49m' : s;
 }
 
 // --- header ---------------------------------------------------------------------------
@@ -135,13 +158,15 @@ const showName = (s, alias) => s.follows.shows.find((h) => h.alias === alias)?.n
 // The header's buttons: play/pause, next track, next episode. Each icon takes
 // the same width whatever it shows, so nothing beside them shifts.
 const ICONS = (playing) => [playing ? '❚❚' : '▶ ', '▸▸', '▸▸❙'];
-export function Transport({ playing, button, active, color }) {
+// `paint(text, i)`, if given, paints button i's text on the backdrop.
+export function Transport({ playing, button, active, color, paint }) {
   const act = useAct();
-  return ui`<${Box} flexShrink=${0} marginRight=${1}>
+  return ui`<${Box} flexShrink=${0} marginRight=${paint ? 0 : 1}>
     ${ICONS(playing).map((icon, i) => {
       const on = active && i === button;
+      const text = ` ${icon.padEnd(3)}`;
       return ui`<${Hit} key=${BUTTONS[i].id} on=${(e) => act({ type: 'button', i }, e)}>
-        <${Text} inverse=${on} color=${on ? color : undefined} dimColor=${!active}>${' '}${icon.padEnd(3)}<//>
+        <${Text} inverse=${on} color=${on ? color : undefined} dimColor=${!active}>${paint ? paint(text, i) : text}<//>
       <//>`;
     })}
   <//>`;
@@ -176,44 +201,62 @@ function NowArt({ gfx, s, v, width, transport }) {
   const cols = gfx.sq(rows, DECK_RATIO);
   const shown = useTurntable(gfx, url, rows, cols, v);
   const [still, stillCols] = coverImage(gfx, url, rows);
-  const bd = backdropImage(gfx, url, width, rows);
-  const textW = Math.max(10, width - cols - 5);
+  const x0 = cols + 3; // where the text starts: a padding cell, the deck, a gap of 2
+  const textW = Math.max(10, width - x0 - 2);
   const tl = timelineImage(gfx, 'now', textW, 1, { ep: v.ep, dur: v.dur, pos: v.pos, color });
-  // All placed directly, not through placeholders: the terminal draws a placed
-  // image over placeholder cells whatever its z, so anything on the backdrop
-  // has to be placed too, after it and above it.
   const pics = useHeldPictures(gfx, url, {
-    bd: bd.ready ? bd : null,
+    bd: gfx.backdrop(url, width, rows),
     deck: shown ? [shown, cols] : null,
     still: still.ready ? [still, stillCols] : null,
   });
-  useOverlay(gfx, 'header', [
-    ...(pics.bd ? [{ key: 'bd', id: pics.bd.id, row: TOP, col: 1, cols: width, rows, z: -1 }] : []),
-    ...(pics.art
-      ? [{ key: 'art', id: pics.art[0].id, row: TOP, col: 2, cols: pics.art[1], rows, z: 1 }]
-      : []),
-    { key: 'tl', id: tl.id, row: TOP + 4, col: cols + 4, cols: textW, rows: 1, z: 1 },
-  ]);
-  return ui`<${Box} paddingX=${1} height=${rows}>
-    <${Box} width=${cols} flexShrink=${0} />
-    <${Box} flexDirection="column" marginLeft=${2} width=${textW}>
-      <${Box}>
-        <${Transport} ...${transport} playing=${v.playing} color=${color} />
-        <${Hit} flexGrow=${1} flexShrink=${1} on=${(e) => act({ type: 'now' }, e)}>
-          <${Text} wrap="truncate-end" bold color=${color}>${link(v.ep.path, v.ep.name || v.alias)}<//>
+  const bd = pics.bd;
+  // Every cell of the header is painted on the backdrop: the gaps, the text,
+  // and the pictures' cells, whose transparent pixels let it show through.
+  const painted = (text, x, y, w) => paint(text, x, y, w, bd);
+  const cellBg = (x, y) => (r, c) => (bd?.[y + r]?.[x + c] ? bgOf(bd[y + r][x + c]) : '');
+  const [art, artCols] = pics.art || [null, 0];
+  const deck = art?.ready
+    ? K.cells(art.id, Math.min(artCols, art.cols ?? artCols), Math.min(rows, art.rows ?? rows), cellBg(1, 0))
+    : [];
+  const deckW = art?.ready ? Math.min(artCols, art.cols ?? artCols) : 0;
+  const time = ` ${timeOf(v)}`;
+  const icons = ICONS(v.playing);
+  const tW = icons.length * 4 + 1;
+  const titleW = Math.max(1, textW - tW - stringWidth(time));
+  const name = v.ep.name || v.alias;
+  const nameW = Math.min(stringWidth(name), titleW); // the link covers the name, not the gap after it
+  const lines = [
+    [showName(s, v.ep.show), v.ep.location, fmtDate(v.ep.date)].filter(Boolean).join(' · '),
+    v.track ? `♪ ${trackName(v.track)}` : v.playing ? 'No track listed here' : 'Paused',
+    v.next ? `next  ${trackName(v.next)}  at ${fmtTime(v.next.offset)}` : '',
+  ];
+  const row = (y, body) =>
+    ui`<${Box} key=${y} height=${1} flexShrink=${0}>
+      <${Text}>${painted('', 0, y, 1)}${deck[y] || ''}${painted('', 1 + deckW, y, x0 - 1 - deckW)}<//>
+      ${body}
+      <${Text}>${painted('', x0 + textW, y, width - x0 - textW)}<//>
+    <//>`;
+  const tlRow = tl.ready
+    ? K.cells(tl.id, Math.min(textW, tl.cols ?? textW), 1, cellBg(x0, 4))[0] +
+      painted('', x0 + Math.min(textW, tl.cols ?? textW), 4, textW - Math.min(textW, tl.cols ?? textW))
+    : painted('', x0, 4, textW);
+  return ui`<${Box} flexDirection="column" height=${rows} width=${width} flexShrink=${0}>
+    ${row(
+      0,
+      ui`<${Box} width=${textW} flexShrink=${0}>
+        <${Transport} ...${transport} playing=${v.playing} color=${color} paint=${(t, i) => painted(t, x0 + i * 4, 0, 4)} />
+        <${Text}>${painted('', x0 + tW - 1, 0, 1)}<//>
+        <${Hit} width=${titleW} flexShrink=${0} on=${(e) => act({ type: 'now' }, e)}>
+          <${Text} bold color=${color}>
+            ${link(v.ep.path, painted(name, x0 + tW, 0, nameW))}${painted('', x0 + tW + nameW, 0, titleW - nameW)}
+          <//>
         <//>
-        <${Text}> ${timeOf(v)}<//>
-      <//>
-      <${Text} wrap="truncate-end" dimColor>
-        ${[showName(s, v.ep.show), v.ep.location, fmtDate(v.ep.date)].filter(Boolean).join(' · ')}
-      <//>
-      <${Text} wrap="truncate-end" dimColor=${!v.track}>
-        ${v.track ? `♪ ${trackName(v.track)}` : v.playing ? 'No track listed here' : 'Paused'}
-      <//>
-      <${Text} wrap="truncate-end" dimColor>${v.next ? `next  ${trackName(v.next)}  at ${fmtTime(v.next.offset)}` : ' '}<//>
-      <${Box} height=${1} flexShrink=${0} />
-      <${Text} wrap="truncate-end" dimColor>${[...v.ep.genres, ...v.ep.moods].join(' · ') || ' '}<//>
-    <//>
+        <${Text}>${painted(time, x0 + tW + titleW, 0, stringWidth(time))}<//>
+      <//>`,
+    )}
+    ${lines.map((text, i) => row(i + 1, ui`<${Text} dimColor=${i !== 1 || !v.track}>${painted(text, x0, i + 1, textW)}<//>`))}
+    ${row(4, ui`<${Text}>${tlRow}<//>`)}
+    ${row(5, ui`<${Text} dimColor>${painted([...v.ep.genres, ...v.ep.moods].join(' · '), x0, 5, textW)}<//>`)}
   <//>`;
 }
 
@@ -240,7 +283,6 @@ function useHeldPictures(gfx, url, { bd, deck, still }) {
   else if (!h || (fresh.bd && fresh.art) || late) show = { url, bd: fresh.bd, art: fresh.art || still };
   else show = h;
   held.current = show;
-  gfx.keep(show.bd);
   gfx.keep(show.art?.[0]);
   return show;
 }
