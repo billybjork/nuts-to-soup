@@ -1,7 +1,7 @@
 // What the TUI draws: the header, the four views, and their pieces. With
 // kitty graphics (`gfx`), covers, the record and the timeline are images;
 // without, the same views fall back to text.
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { buildProfile } from '../lib/rank.js';
@@ -33,8 +33,12 @@ function coverImage(gfx, url, rows, tag = 'sq') {
   const cols = gfx.sq(rows);
   const [w, h] = gfx.px(cols, rows);
   return [
-    gfx.image(`${tag}:${url}:${cols}x${rows}`, cols, rows, async () =>
-      P.rounded(P.cover(await gfx.art.image(url, 400), w, h), Math.round(h * 0.025)),
+    gfx.image(
+      `${tag}:${url}:${cols}x${rows}`,
+      cols,
+      rows,
+      async () => P.rounded(P.cover(await gfx.art.image(url, 400), w, h), Math.round(h * 0.025)),
+      `${tag}:${url}`,
     ),
     cols,
   ];
@@ -48,25 +52,37 @@ function thumbImage(gfx, ep, rows, pct = 0) {
   const url = (small ? ep.thumb : ep.image) || ep.image || ep.thumb;
   const step = pct > 0 && pct < 100 ? Math.max(2, Math.round(pct / 5) * 5) : 0;
   return [
-    gfx.image(`th:${url}:${cols}x${rows}:${step}`, cols, rows, async () => {
-      const img = P.cover(await gfx.art.image(url, small ? 100 : 400), w, h);
-      if (step) {
-        const bh = Math.max(2, Math.round(h * 0.07));
-        P.rect(img, 0, h - bh, w, bh, [0, 0, 0, 160]);
-        P.rect(img, 0, h - bh, (w * step) / 100, bh, [235, 235, 235, 255]);
-      }
-      return img;
-    }),
+    gfx.image(
+      `th:${url}:${cols}x${rows}:${step}`,
+      cols,
+      rows,
+      async () => {
+        const img = P.cover(await gfx.art.image(url, small ? 100 : 400), w, h);
+        if (step) {
+          const bh = Math.max(2, Math.round(h * 0.07));
+          P.rect(img, 0, h - bh, w, bh, [0, 0, 0, 160]);
+          P.rect(img, 0, h - bh, (w * step) / 100, bh, [235, 235, 235, 255]);
+        }
+        return img;
+      },
+      `th:${url}:${cols}x${rows}`,
+    ),
     cols,
   ];
 }
 
 const backdropImage = (gfx, url, cols, rows) =>
-  gfx.image(`bd:${url}:${cols}x${rows}`, cols, rows, async () => {
-    // Blurred, so a quarter of the resolution is plenty; the terminal scales it.
-    const [w, h] = gfx.px(cols, rows).map((n) => Math.max(8, Math.round(n / 4)));
-    return P.darken(P.blur(P.cover(await gfx.art.image(url, 400), w, h), 15), 0.3);
-  });
+  gfx.image(
+    `bd:${url}:${cols}x${rows}`,
+    cols,
+    rows,
+    async () => {
+      // Blurred, so a quarter of the resolution is plenty; the terminal scales it.
+      const [w, h] = gfx.px(cols, rows).map((n) => Math.max(8, Math.round(n / 4)));
+      return P.darken(P.blur(P.cover(await gfx.art.image(url, 400), w, h), 15), 0.3);
+    },
+    `bd:${url}`,
+  );
 
 // Places `e` under the text at a fixed spot while this component is mounted.
 function useOverlay(gfx, name, list) {
@@ -147,11 +163,17 @@ function NowArt({ gfx, s, v, width, transport }) {
   // All placed directly, not through placeholders: the terminal draws a placed
   // image over placeholder cells whatever its z, so anything on the backdrop
   // has to be placed too, after it and above it.
-  const art = shown ? [shown, cols] : still.ready ? [still, stillCols] : null;
+  const pics = useHeldPictures(gfx, url, {
+    bd: bd.ready ? bd : null,
+    deck: shown ? [shown, cols] : null,
+    still: still.ready ? [still, stillCols] : null,
+  });
   useOverlay(gfx, 'header', [
-    ...(bd.ready ? [{ id: bd.id, row: TOP, col: 1, cols: width, rows, z: -1 }] : []),
-    ...(art ? [{ id: art[0].id, row: TOP, col: 2, cols: art[1], rows, z: 1 }] : []),
-    { id: tl.id, row: TOP + 4, col: cols + 4, cols: textW, rows: 1, z: 1 },
+    ...(pics.bd ? [{ key: 'bd', id: pics.bd.id, row: TOP, col: 1, cols: width, rows, z: -1 }] : []),
+    ...(pics.art
+      ? [{ key: 'art', id: pics.art[0].id, row: TOP, col: 2, cols: pics.art[1], rows, z: 1 }]
+      : []),
+    { key: 'tl', id: tl.id, row: TOP + 4, col: cols + 4, cols: textW, rows: 1, z: 1 },
   ]);
   return ui`<${Box} paddingX=${1} height=${rows}>
     <${Box} width=${cols} flexShrink=${0} />
@@ -174,6 +196,34 @@ function NowArt({ gfx, s, v, width, transport }) {
       <${Text} wrap="truncate-end" dimColor>${[...v.ep.genres, ...v.ep.moods].join(' · ') || ' '}<//>
     <//>
   <//>`;
+}
+
+// The header's pictures change together. When the episode changes, the last
+// one's stay up until the new backdrop and turntable are both ready (or a
+// moment passes, and then the cover stands in for a turntable still being
+// drawn), rather than appearing one at a time over a bare header.
+const HOLD = 1500;
+function useHeldPictures(gfx, url, { bd, deck, still }) {
+  const held = useRef(null);
+  const since = useRef({ url: null, at: 0 });
+  const [, wake] = useState(0);
+  if (since.current.url !== url) since.current = { url, at: Date.now() };
+  const late = Date.now() - since.current.at >= HOLD;
+  useEffect(() => {
+    if (late) return;
+    const timer = setTimeout(() => wake((n) => n + 1), HOLD - (Date.now() - since.current.at) + 10);
+    return () => clearTimeout(timer);
+  }, [url, late]);
+  const h = held.current;
+  const fresh = { url, bd, art: deck || (late ? still : null) };
+  let show;
+  if (h && h.url === url) show = { url, bd: bd || h.bd, art: fresh.art || h.art };
+  else if (!h || (fresh.bd && fresh.art) || late) show = { url, bd: fresh.bd, art: fresh.art || still };
+  else show = h;
+  held.current = show;
+  gfx.keep(show.bd);
+  gfx.keep(show.art?.[0]);
+  return show;
 }
 
 function NowText({ v, width, transport }) {
@@ -328,22 +378,29 @@ export function QueuePreview({ gfx, s, card: c, width, height }) {
     const step = Math.round(rows * gfx.ch * 0.06);
     const size = rows * gfx.ch - step * (n - 1);
     const cols = Math.min(width, Math.ceil((size + step * (n - 1)) / gfx.cw));
-    const e = gfx.image(`stack:${eps.slice(0, n).map((x) => x.alias)}:${rows}`, cols, rows, async () => {
-      // The front cover has to load; any behind it that don't are left out.
-      const [front, ...behind] = await Promise.allSettled(
-        eps.slice(0, n).map((x) => gfx.art.image(x.image || x.thumb, 400)),
-      );
-      if (front.status === 'rejected') throw front.reason;
-      const covers = [front.value, ...behind.filter((r) => r.status === 'fulfilled').map((r) => r.value)];
-      const img = P.stack(covers, size);
-      // Keep the box's proportions when a cover behind went missing.
-      return P.draw(
-        P.blank(size + step * (n - 1), size + step * (n - 1)),
-        img,
-        0,
-        size + step * (n - 1) - img.h,
-      );
-    });
+    const stackOf = `stack:${eps.slice(0, n).map((x) => x.alias)}`;
+    const e = gfx.image(
+      `${stackOf}:${rows}`,
+      cols,
+      rows,
+      async () => {
+        // The front cover has to load; any behind it that don't are left out.
+        const [front, ...behind] = await Promise.allSettled(
+          eps.slice(0, n).map((x) => gfx.art.image(x.image || x.thumb, 400)),
+        );
+        if (front.status === 'rejected') throw front.reason;
+        const covers = [front.value, ...behind.filter((r) => r.status === 'fulfilled').map((r) => r.value)];
+        const img = P.stack(covers, size);
+        // Keep the box's proportions when a cover behind went missing.
+        return P.draw(
+          P.blank(size + step * (n - 1), size + step * (n - 1)),
+          img,
+          0,
+          size + step * (n - 1) - img.h,
+        );
+      },
+      stackOf,
+    );
     art = ui`<${Box} height=${rows + 1} flexShrink=${0}><${Img} e=${e} cols=${cols} rows=${rows} /><//>`;
   }
   const followed = s.follows.shows.some((h) => h.alias === c.ep.show);
@@ -453,6 +510,7 @@ export function HostGrid({ gfx, s, focus, columns, height, active = true }) {
                   : P.darken(img, 0.75);
                 return P.rounded(framed, Math.round(hh * 0.04));
               },
+              `host:${h.alias}`,
             );
           return ui`<${Box} key=${h.alias} flexDirection="column" width=${tileCols}>
             <${Img} e=${e} cols=${tileCols} rows=${tileRows} />
@@ -515,6 +573,7 @@ function useTurntable(gfx, url, rows, cols, v) {
   const step = v.dur ? Math.min(steps, Math.round((v.pos / v.dur) * steps)) : 0;
   const want = gfx.turntable(`deck:${url}:${S}:${step}`, { url, S, t: step / steps }, { cols, rows });
   const last = useRef(null);
+  if (want.ready && last.current && last.current !== want) last.current.superseded = true;
   if (want.ready) last.current = want;
   else if (last.current?.url !== url) last.current = null;
   if (want.ready) want.url = url;

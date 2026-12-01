@@ -337,8 +337,14 @@ export async function runTui() {
     gfx = new Gfx({ ...cells, write: null });
     gfx.write = gfx.hook(process.stdout);
   }
+  // Ink asks the terminal about the kitty keyboard protocol before it turns
+  // off echo, so the reply would land on screen as text. Turn it off first.
+  process.stdin.setRawMode(true);
   const app = render(ui`<${GfxProvider} gfx=${gfx}><${App} initial=${client} /><//>`, {
     alternateScreen: true,
+    // Rewrites only the lines that changed: the clock ticking doesn't redraw
+    // every cover.
+    incrementalRendering: true,
     kittyKeyboard: { mode: 'auto' },
     exitOnCtrlC: false,
   });

@@ -66,7 +66,8 @@ export class Gfx {
     this.art = art;
     this.workerUrl = workerUrl;
     this.nextId = 1;
-    this.images = new Map(); // key -> { id, ready, failed, used }
+    this.images = new Map(); // key -> { id, ready, failed, used, cols, rows }
+    this.families = new Map(); // family -> { shown: last ready entry, latest: key last asked for }
     this.slots = new Map(); // name -> { id, sig }
     this.overlays = new Map(); // name -> [{ id, pid, row, col, cols, rows, z }]
     this.pids = new Map();
@@ -75,6 +76,7 @@ export class Gfx {
     this.listeners = new Set();
     this.turn = 0;
     this.jobs = new Map();
+    this.settle = 150; // ms a family's new version waits, while it keeps changing
   }
 
   // Cells for a square `rows` tall, and the pixels for a box of cells.
@@ -97,26 +99,50 @@ export class Gfx {
 
   // An image made once by `make()` (async, returning RGBA) and shown through
   // placeholders at cols x rows. Returns its entry; `ready` once it's sent.
-  image(key, cols, rows, make) {
+  //
+  // Images in a `family` are versions of one picture (other sizes, a focus
+  // frame, a progress step). Until a new version is ready, the last one shown
+  // stands in for it (at its own size: read `cols` and `rows` off the entry),
+  // so nothing blanks; and while one keeps changing (a resize being dragged),
+  // a version is only made once it has been asked for a moment.
+  image(key, cols, rows, make, family) {
     let e = this.images.get(key);
+    const fam = family && this.families.get(family);
+    if (fam) fam.latest = key;
     if (!e) {
-      e = { id: this.id(), ready: false, used: this.turn };
+      e = { id: this.id(), ready: false, used: this.turn, cols, rows };
       this.images.set(key, e);
-      Promise.resolve()
-        .then(make)
-        .then((img) => {
-          if (this.images.get(key) !== e) return;
-          this.write(K.transmit(e.id, img) + K.virtual(e.id, cols, rows));
-          e.bytes = img.w * img.h * 4;
-          e.ready = true;
-          this.changed();
-        })
-        .catch(() => {
-          e.failed = true;
-          this.changed();
-        });
+      const start = () => {
+        // Asked for something newer meanwhile: never made, never sent.
+        if (fam && fam.latest !== key) return this.images.get(key) === e && this.images.delete(key);
+        Promise.resolve()
+          .then(make)
+          .then((img) => {
+            if (this.images.get(key) !== e) return;
+            this.write(K.transmit(e.id, img) + K.virtual(e.id, cols, rows));
+            e.bytes = img.w * img.h * 4;
+            e.ready = true;
+            if (family) {
+              const f = this.families.get(family) || { latest: key };
+              if (f.shown && f.shown !== e) f.shown.superseded = true;
+              f.shown = e;
+              this.families.set(family, f);
+            }
+            this.changed();
+          })
+          .catch(() => {
+            e.failed = true;
+            this.changed();
+          });
+      };
+      if (fam?.shown) setTimeout(start, this.settle).unref?.();
+      else {
+        if (family && !fam) this.families.set(family, { latest: key });
+        start();
+      }
     }
     e.used = this.turn;
+    if (!e.ready && fam?.shown && !fam.shown.freed) return this.keep(fam.shown);
     return e;
   }
 
@@ -128,8 +154,9 @@ export class Gfx {
     if (e.sig !== sig) {
       e.sig = sig;
       const img = make();
-      // Sending it again drops its direct placements: put them back.
-      this.write(K.transmit(e.id, img) + K.virtual(e.id, cols, rows) + this.placements());
+      // Sending it again drops its direct placements: put them back, in the
+      // same synchronized update so it never shows without them.
+      this.write(BSU + K.transmit(e.id, img) + K.virtual(e.id, cols, rows) + this.placements() + ESU);
       e.bytes = img.w * img.h * 4;
     }
     return { id: e.id, ready: true };
@@ -198,7 +225,7 @@ export class Gfx {
   overlay(name, list) {
     const old = this.overlays.get(name) || [];
     const next = (list || []).map((o, i) => {
-      const k = `${name}:${i}`;
+      const k = `${name}:${o.key ?? i}`;
       if (!this.pids.has(k)) this.pids.set(k, this.pids.size + 1);
       return { ...o, pid: this.pids.get(k) };
     });
@@ -207,8 +234,8 @@ export class Gfx {
     if (next.length) this.overlays.set(name, next);
     else this.overlays.delete(name);
     // Placed now: Ink only writes when its text changes, which may be never
-    // while paused.
-    if (JSON.stringify(old) !== JSON.stringify(next)) this.write(this.placements());
+    // while paused. In one synchronized update, so nothing shows half-moved.
+    if (JSON.stringify(old) !== JSON.stringify(next)) this.write(BSU + this.placements() + ESU);
   }
 
   placements() {
@@ -238,31 +265,58 @@ export class Gfx {
       }
       return write(inSync ? chunk : chunk + this.placements(), ...rest);
     };
-    this.unhook = () => (stdout.write = write);
+    // Ink clears the screen on a resize before it starts its synchronized
+    // frame, which would show blank for a moment: hold the screen from the
+    // resize until Ink's frame ends it (or a moment passes).
+    let held = null;
+    const onResize = () => {
+      if (!held) write(BSU);
+      clearTimeout(held);
+      held = setTimeout(() => {
+        held = null;
+        write(ESU);
+      }, 100);
+    };
+    stdout.prependListener?.('resize', onResize);
+    this.unhook = () => {
+      stdout.write = write;
+      stdout.off?.('resize', onResize);
+      clearTimeout(held);
+    };
     return write;
   }
 
   // Called once per render: frees the images the last few renders didn't
   // use, oldest first, while there are too many or they take too much of
   // the terminal's image memory (Rex evicts past about 128 MB).
+  // Versions a family has replaced go as soon as nothing shows them.
   sweep({ limit = 250, budget = 48e6 } = {}) {
     this.turn++;
     const all = [...this.images.values(), ...this.slots.values()];
     let bytes = all.reduce((n, e) => n + (e.bytes || 0), 0);
     let count = this.images.size;
-    if (count <= limit && bytes <= budget) return;
     const stale = [...this.images]
       .filter(([, e]) => e.used < this.turn - 2)
-      .sort((a, b) => a[1].used - b[1].used);
+      .sort((a, b) => (b[1].superseded ? 1 : 0) - (a[1].superseded ? 1 : 0) || a[1].used - b[1].used);
     let out = '';
     for (const [key, e] of stale) {
-      if (count <= limit && bytes <= budget) break;
+      if (!e.superseded && count <= limit && bytes <= budget) break;
       this.images.delete(key);
+      e.freed = true;
       out += K.free(e.id);
       count--;
       bytes -= e.bytes || 0;
     }
     if (out) this.write(out);
+  }
+
+  // Frees an entry now (a turntable step that a newer one has replaced).
+  drop(key) {
+    const e = this.images.get(key);
+    if (!e) return;
+    this.images.delete(key);
+    e.freed = true;
+    if (e.ready || e.spinning !== undefined) this.write(K.free(e.id));
   }
 
   dispose() {
@@ -290,10 +344,14 @@ const noop = () => () => {};
 const zero = () => 0;
 
 // An image entry's placeholder cells, or blank space of the same size.
+// A stand-in from the image's family may be another size: it keeps its own,
+// within the box.
 export function Img({ e, cols, rows }) {
   if (!e?.ready) return ui`<${Box} width=${cols} height=${rows} flexShrink=${0} />`;
-  return ui`<${Box} flexDirection="column" width=${cols} height=${rows} flexShrink=${0}>
-    ${K.cells(e.id, cols, rows).map((line, i) => ui`<${Text} key=${i}>${line}<//>`)}
+  const c = Math.min(cols, e.cols ?? cols);
+  const r = Math.min(rows, e.rows ?? rows);
+  return ui`<${Box} flexDirection="column" width=${cols} height=${rows} flexShrink=${0} overflow="hidden">
+    ${K.cells(e.id, c, r).map((line, i) => ui`<${Text} key=${i}>${line}<//>`)}
   <//>`;
 }
 

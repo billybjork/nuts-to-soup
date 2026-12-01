@@ -235,7 +235,9 @@ test("overlays go up at once, are re-placed inside each of Ink's frames, and com
   assert.deepEqual(stdout.out, ['plain']);
   const place = /^\x1b7\x1b\[3;1H\x1b_Ga=p,q=2,i=5,p=1,c=80,r=6,z=-1,C=1\x1b\\\x1b8$/; // eslint-disable-line no-control-regex
   gfx.overlay('backdrop', [{ id: 5, row: 3, col: 1, cols: 80, rows: 6, z: -1 }]);
-  assert.match(stdout.out[1], place); // without waiting for Ink
+  // without waiting for Ink, in a synchronized update of its own
+  assert.ok(stdout.out[1].startsWith('\x1b[?2026h') && stdout.out[1].endsWith('\x1b[?2026l'));
+  assert.match(stdout.out[1].slice(8, -8), place);
   gfx.overlay('backdrop', [{ id: 5, row: 3, col: 1, cols: 80, rows: 6, z: -1 }]);
   assert.equal(stdout.out.length, 2, 'unchanged, so not sent again');
   stdout.write('\x1b[?2026h');
@@ -248,7 +250,7 @@ test("overlays go up at once, are re-placed inside each of Ink's frames, and com
   assert.match(stdout.out[5], /^unsynced\x1b7/); // eslint-disable-line no-control-regex
 
   gfx.overlay('backdrop', null);
-  assert.equal(stdout.out[6], '\x1b_Ga=d,d=i,q=2,i=5,p=1\x1b\\');
+  assert.equal(stdout.out[6], '\x1b[?2026h\x1b_Ga=d,d=i,q=2,i=5,p=1\x1b\\\x1b[?2026l');
   stdout.write('after');
   assert.equal(stdout.out[7], 'after');
 });
@@ -299,6 +301,37 @@ test('an image is sent once when ready, and freed when no render has used it for
   for (let i = 0; i < 4; i++) gfx.sweep({ limit: 1 }); // 'a' unused for several renders
   assert.match(sent.join(''), new RegExp(`a=d,d=I,q=2,i=(${a.id}|${failed.id})`));
   assert.equal(gfx.images.size, 1);
+});
+
+test("a family's last version stands in until the next is ready, which waits out a resize", async () => {
+  const sent = [];
+  const gfx = new Gfx({ cw: 10, ch: 20, write: (s) => sent.push(s), art: {} });
+  gfx.settle = 5;
+  const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+  const made = [];
+  const make = (k) => async () => (made.push(k), P.blank(20, 20));
+  const small = gfx.image('bd:x:4x1', 4, 1, make('4x1'), 'bd:x');
+  await tick();
+  assert.equal(small.ready, true);
+
+  // Dragged through 5x1 and 6x1: the 4x1 stands in, and only 6x1 is made.
+  assert.equal(gfx.image('bd:x:5x1', 5, 1, make('5x1'), 'bd:x'), small);
+  assert.equal(gfx.image('bd:x:6x1', 6, 1, make('6x1'), 'bd:x'), small);
+  assert.equal(small.cols, 4, 'it keeps its own size');
+  await tick(20);
+  assert.deepEqual(made, ['4x1', '6x1']);
+  const big = gfx.image('bd:x:6x1', 6, 1, make('again'), 'bd:x');
+  assert.equal(big.ready, true);
+  assert.notEqual(big, small);
+
+  // The replaced version is freed once nothing shows it, whatever the budget.
+  sent.length = 0;
+  for (let i = 0; i < 4; i++) {
+    gfx.image('bd:x:6x1', 6, 1, make('again'), 'bd:x');
+    gfx.sweep();
+  }
+  assert.match(sent.join(''), new RegExp(`a=d,d=I,q=2,i=${small.id}\\b`));
+  assert.ok(!sent.join('').includes(`i=${big.id},`));
 });
 
 // --- views ----------------------------------------------------------------------------
