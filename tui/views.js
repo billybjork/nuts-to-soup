@@ -16,6 +16,7 @@ import {
   livePosition,
 } from '../lib/view.js';
 import { Img, useAccent } from './graphics.js';
+import { BUTTONS, MENU } from './keys.js';
 import * as P from './pixels.js';
 
 const ui = htm.bind(React.createElement);
@@ -102,16 +103,38 @@ export function Tabs({ view, count }) {
 const timeOf = (v) => `${fmtTime(v.pos)}${v.dur ? ` / ${fmtTime(v.dur)}` : ''}`;
 const showName = (s, alias) => s.follows.shows.find((h) => h.alias === alias)?.name || alias;
 
-export function Now({ gfx, s, v, width }) {
-  if (!gfx) return ui`<${NowText} v=${v} width=${width} />`;
-  if (!v)
-    return ui`<${Box} paddingX=${1} height=${HEADER_ROWS}>
-      <${Text} dimColor>Nothing playing. Enter plays the focused card, space plays the top one.<//>
-    <//>`;
-  return ui`<${NowArt} gfx=${gfx} s=${s} v=${v} width=${width} />`;
+// The header's buttons: play/pause, next track, next episode. Each icon takes
+// the same width whatever it shows, so nothing beside them shifts.
+const ICONS = (playing) => [playing ? '❚❚' : '▶ ', '▸▸', '▸▸❙'];
+export function Transport({ playing, button, active, color }) {
+  return ui`<${Box} flexShrink=${0} marginRight=${1}>
+    ${ICONS(playing).map((icon, i) => {
+      const on = active && i === button;
+      return ui`<${Text} key=${BUTTONS[i].id} inverse=${on} color=${on ? color : undefined} dimColor=${!active}>
+        ${' '}${icon.padEnd(3)}
+      <//>`;
+    })}
+  <//>`;
 }
 
-function NowArt({ gfx, s, v, width }) {
+// A queue card's choices, in place of its details while it's open.
+const Menu = ({ at }) =>
+  ui`<${Text}>${MENU.map(
+    (m, i) => ui`<${Text} key=${m.id} inverse=${i === at} dimColor=${i !== at}> ${m.label} <//>`,
+  )}<//>`;
+
+// `transport` is { button, active }: which button has focus, if the header does.
+export function Now({ gfx, s, v, width, transport }) {
+  if (!gfx) return ui`<${NowText} v=${v} width=${width} transport=${transport} />`;
+  if (!v)
+    return ui`<${Box} paddingX=${1} height=${HEADER_ROWS}>
+      <${Transport} ...${transport} playing=${false} />
+      <${Text} dimColor>Nothing playing<//>
+    <//>`;
+  return ui`<${NowArt} gfx=${gfx} s=${s} v=${v} width=${width} transport=${transport} />`;
+}
+
+function NowArt({ gfx, s, v, width, transport }) {
   const url = v.ep.image || v.ep.thumb;
   const color = useAccent(gfx, url);
   const rows = HEADER_ROWS;
@@ -134,8 +157,9 @@ function NowArt({ gfx, s, v, width }) {
     <${Box} width=${cols} flexShrink=${0} />
     <${Box} flexDirection="column" marginLeft=${2} width=${textW}>
       <${Box}>
+        <${Transport} ...${transport} playing=${v.playing} color=${color} />
         <${Box} flexGrow=${1} flexShrink=${1}>
-          <${Text} wrap="truncate-end" bold color=${color}>${v.playing ? '▶ ' : '❚❚ '}${v.ep.name || v.alias}<//>
+          <${Text} wrap="truncate-end" bold color=${color}>${v.ep.name || v.alias}<//>
         <//>
         <${Text}> ${timeOf(v)}<//>
       <//>
@@ -152,20 +176,19 @@ function NowArt({ gfx, s, v, width }) {
   <//>`;
 }
 
-function NowText({ v, width }) {
+function NowText({ v, width, transport }) {
   if (!v)
-    return ui`<${Box} flexDirection="column" paddingX=${1} height=${3}>
-      <${Text} dimColor>Nothing playing. Enter plays the focused card, space plays the top one.<//>
+    return ui`<${Box} paddingX=${1} height=${3}>
+      <${Transport} ...${transport} playing=${false} color="green" />
+      <${Text} dimColor>Nothing playing<//>
     <//>`;
   const bar = Math.max(0, width - 2);
   const done = v.dur ? Math.round(Math.min(1, v.pos / v.dur) * bar) : 0;
   return ui`<${Box} flexDirection="column" paddingX=${1} height=${3}>
     <${Box}>
+      <${Transport} ...${transport} playing=${v.playing} color="green" />
       <${Box} flexGrow=${1} flexShrink=${1}>
-        <${Text} wrap="truncate-end">
-          <${Text} color=${v.playing ? 'green' : undefined}>${v.playing ? '▶ ' : '❚❚ '}<//>
-          <${Text} bold>${v.ep.name || v.alias}<//>
-        <//>
+        <${Text} wrap="truncate-end" bold>${v.ep.name || v.alias}<//>
       <//>
       <${Text}> ${timeOf(v)}<//>
     <//>
@@ -208,11 +231,14 @@ const Marker = ({ on, rows = 1 }) =>
 
 export const previewWidth = (columns) => (columns >= 100 ? Math.min(46, Math.round(columns * 0.36)) : 0);
 
-export function queueItems({ gfx, s, cards, focus, dense }) {
+// `active`: the list has focus (not the header). `menu`: the open menu's
+// choice, on the focused card, or null.
+export function queueItems({ gfx, s, cards, focus, dense, active = true, menu = null }) {
   const w = String(cards.length).length;
   const rows = gfx && !dense ? 2 : 1;
   return cards.map((c, i) => {
-    const on = i === focus;
+    const on = active && i === focus;
+    const open = on && menu != null;
     const { pct, notes } = cardInfo(s, c);
     const more = c.stack.length ? ui`<${Text} color="yellow"> ×${c.stack.length + 1}<//>` : '';
     const meta = [...notes, c.ep.genres.join(', ')].filter(Boolean).join(' · ');
@@ -225,16 +251,20 @@ export function queueItems({ gfx, s, cards, focus, dense }) {
           <${Box} marginLeft=${1} flexShrink=${0}><${Img} e=${thumb} cols=${cols} rows=${2} /><//>
           <${Box} flexDirection="column" marginLeft=${1} flexGrow=${1} flexShrink=${1}>
             <${Text} wrap="truncate-end"><${Text} bold inverse=${on}>${title}<//>${more}<//>
-            <${Text} wrap="truncate-end" dimColor>${' '.repeat(w + 1)}${meta}<//>
+            ${
+              open
+                ? ui`<${Text} wrap="truncate-end">${' '.repeat(w)}<${Menu} at=${menu} /><//>`
+                : ui`<${Text} wrap="truncate-end" dimColor>${' '.repeat(w + 1)}${meta}<//>`
+            }
           <//>
         <//>`
         : ui`<${Box} key=${c.key} height=${1}>
           <${Marker} on=${on} />
           ${gfx && ui`<${Box} marginLeft=${1} flexShrink=${0}><${Img} e=${thumb} cols=${cols} rows=${1} /><//>`}
           <${Box} flexGrow=${1} flexShrink=${1}>
-            <${Text} wrap="truncate-end" inverse=${on}>
+            <${Text} wrap="truncate-end" inverse=${on && !open}>
               <${Text} dimColor> ${String(i + 1).padStart(w)} <//>${c.ep.name || c.alias}${more}
-              <${Text} dimColor>${'  '}${meta}<//>
+              ${open ? ui`<${Text}>${' '}<${Menu} at=${menu} /><//>` : ui`<${Text} dimColor>${'  '}${meta}<//>`}
             <//>
           <//>
         <//>`;
@@ -243,14 +273,14 @@ export function queueItems({ gfx, s, cards, focus, dense }) {
   });
 }
 
-export function trackItems({ gfx, s, focus }) {
+export function trackItems({ gfx, s, focus, active = true }) {
   const items = [];
   const focusable = [];
   let i = 0;
   for (const t of tracksView(s)) {
     if (t.day)
       items.push({ key: `d${items.length}`, el: ui`<${Text} key=${`d${items.length}`} bold> ${t.day}<//>` });
-    const on = i === focus;
+    const on = active && i === focus;
     const when = t.live
       ? 'Playing'
       : new Date(t.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -389,7 +419,7 @@ const latestOf = (s, alias) =>
     .filter((e) => e.show === alias)
     .sort((a, b) => b.date - a.date);
 
-export function HostGrid({ gfx, s, focus, columns, height }) {
+export function HostGrid({ gfx, s, focus, columns, height, active = true }) {
   const { shows, genres } = hostsView(s, buildProfile(s));
   const { tileRows, tileCols, per } = hostGrid(gfx, columns, height);
   const sel = shows[Math.min(focus, shows.length - 1)];
@@ -406,7 +436,7 @@ export function HostGrid({ gfx, s, focus, columns, height }) {
       ui`<${Box} key=${r} gap=${2} height=${tileRows + 1}>
         ${shows.slice(r * per, r * per + per).map((h, k) => {
           const i = r * per + k;
-          const on = i === focus;
+          const on = active && i === focus;
           const ep = latestOf(s, h.alias)[0];
           const url = ep?.image || ep?.thumb;
           const [w, hh] = gfx.px(tileCols, tileRows);

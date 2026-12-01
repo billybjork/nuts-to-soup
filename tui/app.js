@@ -5,14 +5,17 @@
 // timeline (views.js); elsewhere, the same views in text.
 import fs from 'node:fs';
 import path from 'node:path';
-import React, { useState, useEffect, useMemo } from 'react';
+import { execFile } from 'node:child_process';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { render, Box, Text, useInput, useApp, useWindowSize } from 'ink';
 import htm from 'htm';
 import { connect } from './client.js';
 import { socketPath } from './paths.js';
 import { buildProfile } from '../lib/rank.js';
+import { NTS } from '../lib/nts.js';
 import { ago, fmtDate, isPlaying, nowView, queueCards, queuedCount, hostsView } from '../lib/view.js';
 import { detect, Gfx, GfxProvider, useGfx } from './graphics.js';
+import { onKey, BUTTONS } from './keys.js';
 import {
   Tabs,
   Now,
@@ -28,13 +31,9 @@ import {
 } from './views.js';
 
 const ui = htm.bind(React.createElement);
-const VIEWS = { 1: 'queue', 2: 'tracks', 3: 'hosts' };
-const KEYS =
-  'j/k move · enter play · shift+enter/t play next · x remove · alt+↑/↓ reorder · space play/pause · n skip · N next track · 1/2/3 views · q quit';
-const ART_KEYS = `${KEYS.replace(' · q quit', '')} · d density · q quit`;
 
 // Hosts without graphics: the list the TUI always had.
-function hostLines(s, focus) {
+function hostLines(s, focus, active) {
   const { shows, genres } = hostsView(s, buildProfile(s));
   const head = (text) => ({ key: text, el: ui`<${Text} key=${text} bold> ${text}<//>` });
   return [
@@ -42,8 +41,8 @@ function hostLines(s, focus) {
     ...shows.map((h, i) => ({
       key: h.alias,
       focusable: true,
-      el: ui`<${Text} key=${h.alias} wrap="truncate-end" inverse=${i === focus}>
-        ${i === focus ? '›' : ' '} ${h.name}<${Text} dimColor>${'  '}${fmtDate(h.last)}<//>
+      el: ui`<${Text} key=${h.alias} wrap="truncate-end" inverse=${active && i === focus}>
+        ${active && i === focus ? '›' : ' '} ${h.name}<${Text} dimColor>${'  '}${fmtDate(h.last)}<//>
       <//>`,
     })),
     head('Your sound'),
@@ -62,7 +61,7 @@ function hostLines(s, focus) {
   ];
 }
 
-function App({ initial }) {
+export function App({ initial }) {
   const { exit } = useApp();
   const gfx = useGfx();
   const { columns, rows } = useWindowSize();
@@ -71,6 +70,10 @@ function App({ initial }) {
   const [online, setOnline] = useState(true);
   const [view, setView] = useState('queue');
   const [focus, setFocus] = useState(0);
+  // The header's buttons have focus when the TUI opens, on play/pause.
+  const [zone, setZone] = useState('transport');
+  const [button, setButton] = useState(0);
+  const [menu, setMenu] = useState(null); // the open queue menu's choice
   const [dense, setDense] = useState(false);
   const [toast, setToast] = useState(null);
   const [seek, setSeek] = useState(null); // a jump the NTS tab hasn't reported back yet
@@ -148,18 +151,19 @@ function App({ initial }) {
   let items = [];
   let focusable = [];
   let tracks = [];
+  const active = zone === 'list';
   if (s && view === 'queue') {
-    items = queueItems({ gfx, s, cards, focus, dense });
+    items = queueItems({ gfx, s, cards, focus, dense, active, menu });
     focusable = items;
   } else if (s && view === 'tracks') {
-    const t = trackItems({ gfx, s, focus });
+    const t = trackItems({ gfx, s, focus, active });
     items = t.items;
     tracks = t.focusable;
     focusable = tracks;
   } else if (s && view === 'hosts') {
     if (grid) focusable = hostsView(s, buildProfile(s)).shows;
     else {
-      items = hostLines(s, focus);
+      items = hostLines(s, focus, active);
       focusable = items.filter((l) => l.focusable);
     }
   }
@@ -175,6 +179,10 @@ function App({ initial }) {
   useEffect(() => {
     if (focus > 0 && focus >= n) setFocus(Math.max(0, n - 1));
   }, [focus, n]);
+  // A menu belongs to the card it opened on: it closes if the queue moves
+  // that card away.
+  const focusedKey = view === 'queue' ? cards[focus]?.key : null;
+  useEffect(() => setMenu(null), [focusedKey]);
 
   // Sends a command and reports how it went, as the panel does.
   async function run(msg) {
@@ -205,6 +213,28 @@ function App({ initial }) {
     run({ type: 'jump', alias: v.alias, path: v.ep.path, offset: v.next.offset });
   }
 
+  // Opening the player starts playing, unless something already is.
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current || !s || !online) return;
+    started.current = true;
+    if (!isPlaying(s.now)) run({ type: 'toggle', play: true });
+  });
+
+  // The focused thing's page on nts.live, in the browser.
+  function open() {
+    let url;
+    if (zone === 'transport') url = v && NTS + v.ep.path;
+    else if (view === 'queue') url = cards[focus] && NTS + cards[focus].ep.path;
+    else if (view === 'tracks') url = tracks[focus]?.track.path && NTS + tracks[focus].track.path;
+    else if (view === 'hosts') {
+      const h = grid ? focusable[focus] : hostsView(s, buildProfile(s)).shows[focus];
+      url = h && `${NTS}/shows/${h.alias}`;
+    }
+    if (!url) return;
+    execFile('open', [url], (error) => error && setToast(`Couldn't open ${url}`));
+  }
+
   function reorder(to) {
     if (to < 0 || to >= cards.length) return;
     const order = cards.map((c) => c.alias);
@@ -214,8 +244,8 @@ function App({ initial }) {
   }
 
   useInput((input, key) => {
-    if (input === 'q' || (key.ctrl && input === 'c')) return exit();
     if (!online) {
+      if (input === 'q' || (key.ctrl && input === 'c')) return exit();
       if (input === ' ')
         connect().then(
           () => setToast('Starting Chrome…'),
@@ -223,34 +253,40 @@ function App({ initial }) {
         );
       return;
     }
-    if (!s) return;
+    const a = onKey(input, key, { zone, button, view, focus, n, per: grid ? grid.per : 0, menu });
+    if (a.zone !== undefined) setZone(a.zone);
+    if (a.button !== undefined) setButton(a.button);
+    if (a.view !== undefined) setView(a.view);
+    if (a.focus !== undefined) setFocus(a.focus);
+    if (a.menu !== undefined) setMenu(a.menu);
+    if (a.do === 'quit') return exit();
+    if (!s || !a.do) return;
     const card = view === 'queue' && cards[focus];
-    const move = (i) => setFocus(Math.max(0, Math.min(n - 1, i)));
-    const row = grid ? grid.per : 1;
-    if (key.meta && (key.upArrow || key.downArrow))
-      return view === 'queue' && reorder(focus + (key.upArrow ? -1 : 1));
-    if (input === 'j' || key.downArrow) return move(focus + row);
-    if (input === 'k' || key.upArrow) return move(focus - row);
-    if (grid && (input === 'l' || key.rightArrow)) return move(focus + 1);
-    if (grid && (input === 'h' || key.leftArrow)) return move(focus - 1);
-    if (key.pageDown) return move(focus + 10);
-    if (key.pageUp) return move(focus - 10);
-    if (key.return && view === 'tracks') {
-      const t = tracks[focus]?.track;
-      if (!t) return;
-      setSeek({ alias: t.alias, pos: t.offset, at: Date.now() });
-      return run({ type: 'jump', alias: t.alias, path: t.path, offset: t.offset });
-    }
-    if ((key.return && key.shift) || input === 't') return card && run({ type: 'top', alias: card.alias });
-    if (key.return) return card && run({ type: 'play', alias: card.alias });
-    if (input === 'x') return card && run({ type: 'remove', aliases: [card.alias] });
-    if (input === ' ') return run({ type: 'toggle', play: !isPlaying(s.now) });
-    if (input === 'N') return nextTrack();
-    if (input === 'n') return run({ type: 'skip' });
-    if (input === 'd' && gfx) return setDense((d) => !d);
-    if (VIEWS[input]) {
-      setView(VIEWS[input]);
-      setFocus(0);
+    switch (a.do) {
+      case 'toggle':
+        return run({ type: 'toggle', play: !isPlaying(s.now) });
+      case 'skip':
+        return run({ type: 'skip' });
+      case 'next':
+        return nextTrack();
+      case 'open':
+        return open();
+      case 'dense':
+        return gfx && setDense((d) => !d);
+      case 'reorder':
+        return reorder(a.to);
+      case 'top':
+        return card && run({ type: 'top', alias: card.alias });
+      case 'play':
+        return card && run({ type: 'play', alias: card.alias });
+      case 'remove':
+        return card && run({ type: 'remove', aliases: [card.alias] });
+      case 'jump': {
+        const t = tracks[focus]?.track;
+        if (!t) return;
+        setSeek({ alias: t.alias, pos: t.offset, at: Date.now() });
+        return run({ type: 'jump', alias: t.alias, path: t.path, offset: t.offset });
+      }
     }
   });
 
@@ -262,7 +298,7 @@ function App({ initial }) {
   let body;
   if (!s) body = ui`<${Box} height=${height} />`;
   else if (grid)
-    body = ui`<${HostGrid} gfx=${gfx} s=${s} focus=${focus} columns=${columns} height=${height} />`;
+    body = ui`<${HostGrid} gfx=${gfx} s=${s} focus=${focus} columns=${columns} height=${height} active=${active} />`;
   else {
     const side =
       pw > 0 &&
@@ -280,12 +316,12 @@ function App({ initial }) {
   return ui`<${Box} flexDirection="column" width=${columns} height=${rows}>
     <${Tabs} view=${view} count=${s ? queuedCount(s) : 0} />
     <${Text}> <//>
-    <${Now} gfx=${gfx} s=${s} v=${v} width=${columns} />
+    <${Now} gfx=${gfx} s=${s} v=${v} width=${columns} transport=${{ button, active: !active }} />
     <${Text}> <//>
     ${body}
     <${Box} paddingX=${1}>
       <${Text} wrap="truncate-end" color=${online ? undefined : 'yellow'} dimColor=${online && !toast}>
-        ${online ? toast || (gfx ? ART_KEYS : KEYS) : 'Chrome is closed. Waiting for it to start. Space starts it, q quits.'}
+        ${online ? toast || (active ? ' ' : BUTTONS[button].label) : 'Chrome is closed. Waiting for it to start. Space starts it, q quits.'}
       <//>
     <//>
   <//>`;
