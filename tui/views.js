@@ -1,7 +1,7 @@
 // What the TUI draws: the header, the four views, and their pieces. With
 // kitty graphics (`gfx`), covers, the record and the timeline are images;
 // without, the same views fall back to text.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import htm from 'htm';
 import { buildProfile } from '../lib/rank.js';
@@ -17,6 +17,8 @@ import {
 } from '../lib/view.js';
 import { Img, useAccent } from './graphics.js';
 import { BUTTONS, MENU } from './keys.js';
+import { Hit } from './mouse.js';
+import { NTS } from '../lib/nts.js';
 import * as P from './pixels.js';
 
 const ui = htm.bind(React.createElement);
@@ -25,6 +27,14 @@ const rgbOf = (color) =>
   /^#[0-9a-f]{6}$/i.test(color) ? [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)) : GREEN;
 export const HEADER_ROWS = 6; // the header's height with graphics; 3 without
 export const TOP = 3; // the screen row views start on, below the tabs and a gap
+
+// What a click does: the app passes act(target, event), and the views name
+// what was clicked ({ type: 'card', i }, { type: 'tab', view }, ...).
+export const Act = createContext(() => {});
+const useAct = () => useContext(Act);
+
+// Text that's a link to a page on nts.live, which terminals open on click.
+const link = (path, text) => (path ? `\x1b]8;;${NTS}${path}\x1b\\${text}\x1b]8;;\x1b\\` : text);
 
 // --- images --------------------------------------------------------------------------
 
@@ -104,8 +114,11 @@ function timelineImage(gfx, name, cols, rows, { ep, dur, pos, color, focus = -1 
 // --- header ---------------------------------------------------------------------------
 
 export function Tabs({ view, count }) {
+  const act = useAct();
   const tab = (v, label) =>
-    ui`<${Text} key=${v} bold=${view === v} dimColor=${view !== v} underline=${view === v}>${label}<//>`;
+    ui`<${Hit} key=${v} on=${(e) => act({ type: 'tab', view: v }, e)}>
+      <${Text} bold=${view === v} dimColor=${view !== v} underline=${view === v}>${label}<//>
+    <//>`;
   return ui`<${Box} gap=${2} paddingX=${1}>
     <${Text} bold>Nuts to Soup<//>
     ${[
@@ -123,21 +136,26 @@ const showName = (s, alias) => s.follows.shows.find((h) => h.alias === alias)?.n
 // the same width whatever it shows, so nothing beside them shifts.
 const ICONS = (playing) => [playing ? '❚❚' : '▶ ', '▸▸', '▸▸❙'];
 export function Transport({ playing, button, active, color }) {
+  const act = useAct();
   return ui`<${Box} flexShrink=${0} marginRight=${1}>
     ${ICONS(playing).map((icon, i) => {
       const on = active && i === button;
-      return ui`<${Text} key=${BUTTONS[i].id} inverse=${on} color=${on ? color : undefined} dimColor=${!active}>
-        ${' '}${icon.padEnd(3)}
+      return ui`<${Hit} key=${BUTTONS[i].id} on=${(e) => act({ type: 'button', i }, e)}>
+        <${Text} inverse=${on} color=${on ? color : undefined} dimColor=${!active}>${' '}${icon.padEnd(3)}<//>
       <//>`;
     })}
   <//>`;
 }
 
 // A queue card's choices, in place of its details while it's open.
-const Menu = ({ at }) =>
-  ui`<${Text}>${MENU.map(
-    (m, i) => ui`<${Text} key=${m.id} inverse=${i === at} dimColor=${i !== at}> ${m.label} <//>`,
+function Menu({ at }) {
+  const act = useAct();
+  return ui`<${Box} flexShrink=${0}>${MENU.map(
+    (m, i) => ui`<${Hit} key=${m.id} on=${(e) => act({ type: 'menu', i }, e)}>
+      <${Text} inverse=${i === at} dimColor=${i !== at}> ${m.label} <//>
+    <//>`,
   )}<//>`;
+}
 
 // `transport` is { button, active }: which button has focus, if the header does.
 export function Now({ gfx, s, v, width, transport }) {
@@ -151,6 +169,7 @@ export function Now({ gfx, s, v, width, transport }) {
 }
 
 function NowArt({ gfx, s, v, width, transport }) {
+  const act = useAct();
   const url = v.ep.image || v.ep.thumb;
   const color = useAccent(gfx, url);
   const rows = HEADER_ROWS;
@@ -180,8 +199,8 @@ function NowArt({ gfx, s, v, width, transport }) {
     <${Box} flexDirection="column" marginLeft=${2} width=${textW}>
       <${Box}>
         <${Transport} ...${transport} playing=${v.playing} color=${color} />
-        <${Box} flexGrow=${1} flexShrink=${1}>
-          <${Text} wrap="truncate-end" bold color=${color}>${v.ep.name || v.alias}<//>
+        <${Hit} flexGrow=${1} flexShrink=${1} on=${(e) => act({ type: 'now' }, e)}>
+          <${Text} wrap="truncate-end" bold color=${color}>${link(v.ep.path, v.ep.name || v.alias)}<//>
         <//>
         <${Text}> ${timeOf(v)}<//>
       <//>
@@ -227,6 +246,7 @@ function useHeldPictures(gfx, url, { bd, deck, still }) {
 }
 
 function NowText({ v, width, transport }) {
+  const act = useAct();
   if (!v)
     return ui`<${Box} paddingX=${1} height=${3}>
       <${Transport} ...${transport} playing=${false} color="green" />
@@ -237,8 +257,8 @@ function NowText({ v, width, transport }) {
   return ui`<${Box} flexDirection="column" paddingX=${1} height=${3}>
     <${Box}>
       <${Transport} ...${transport} playing=${v.playing} color="green" />
-      <${Box} flexGrow=${1} flexShrink=${1}>
-        <${Text} wrap="truncate-end" bold>${v.ep.name || v.alias}<//>
+      <${Hit} flexGrow=${1} flexShrink=${1} on=${(e) => act({ type: 'now' }, e)}>
+        <${Text} wrap="truncate-end" bold>${link(v.ep.path, v.ep.name || v.alias)}<//>
       <//>
       <${Text}> ${timeOf(v)}<//>
     <//>
@@ -283,6 +303,12 @@ export const previewWidth = (columns) => (columns >= 100 ? Math.min(46, Math.rou
 
 // `active`: the list has focus (not the header). `menu`: the open menu's
 // choice, on the focused card, or null.
+// A row that takes clicks for the `type` item `i`.
+function Card({ i, type = 'card', children, ...props }) {
+  const act = useAct();
+  return ui`<${Hit} on=${(e) => act({ type, i }, e)} ...${props}>${children}<//>`;
+}
+
 export function queueItems({ gfx, s, cards, focus, dense, active = true, menu = null }) {
   const w = String(cards.length).length;
   const rows = gfx && !dense ? 2 : 1;
@@ -292,31 +318,32 @@ export function queueItems({ gfx, s, cards, focus, dense, active = true, menu = 
     const { pct, notes } = cardInfo(s, c);
     const more = c.stack.length ? ui`<${Text} color="yellow"> ×${c.stack.length + 1}<//>` : '';
     const meta = [...notes, c.ep.genres.join(', ')].filter(Boolean).join(' · ');
-    const title = `${String(i + 1).padStart(w)} ${c.ep.name || c.alias}`;
+    const title = `${String(i + 1).padStart(w)} ${link(c.ep.path, c.ep.name || c.alias)}`;
     const render = () => {
       const [thumb, cols] = gfx ? thumbImage(gfx, c.ep, rows, pct) : [null, 0];
       return rows === 2
-        ? ui`<${Box} key=${c.key} height=${2}>
+        ? ui`<${Card} key=${c.key} i=${i} height=${2}>
           <${Marker} on=${on} rows=${2} />
           <${Box} marginLeft=${1} flexShrink=${0}><${Img} e=${thumb} cols=${cols} rows=${2} /><//>
           <${Box} flexDirection="column" marginLeft=${1} flexGrow=${1} flexShrink=${1}>
             <${Text} wrap="truncate-end"><${Text} bold inverse=${on}>${title}<//>${more}<//>
             ${
               open
-                ? ui`<${Text} wrap="truncate-end">${' '.repeat(w)}<${Menu} at=${menu} /><//>`
+                ? ui`<${Box}><${Text}>${' '.repeat(w)}<//><${Menu} at=${menu} /><//>`
                 : ui`<${Text} wrap="truncate-end" dimColor>${' '.repeat(w + 1)}${meta}<//>`
             }
           <//>
         <//>`
-        : ui`<${Box} key=${c.key} height=${1}>
+        : ui`<${Card} key=${c.key} i=${i} height=${1}>
           <${Marker} on=${on} />
           ${gfx && ui`<${Box} marginLeft=${1} flexShrink=${0}><${Img} e=${thumb} cols=${cols} rows=${1} /><//>`}
           <${Box} flexGrow=${1} flexShrink=${1}>
             <${Text} wrap="truncate-end" inverse=${on && !open}>
-              <${Text} dimColor> ${String(i + 1).padStart(w)} <//>${c.ep.name || c.alias}${more}
-              ${open ? ui`<${Text}>${' '}<${Menu} at=${menu} /><//>` : ui`<${Text} dimColor>${'  '}${meta}<//>`}
+              <${Text} dimColor> ${String(i + 1).padStart(w)} <//>${link(c.ep.path, c.ep.name || c.alias)}${more}
+              ${!open && ui`<${Text} dimColor>${'  '}${meta}<//>`}
             <//>
           <//>
+          ${open && ui`<${Box} marginLeft=${1}><${Menu} at=${menu} /><//>`}
         <//>`;
     };
     return { key: c.key, height: rows, render };
@@ -335,9 +362,10 @@ export function trackItems({ gfx, s, focus, active = true }) {
       ? 'Playing'
       : new Date(t.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     const key = `t${i}`;
+    const idx = i;
     const render = () => {
       const [thumb, cols] = gfx && t.ep ? thumbImage(gfx, t.ep, 1) : [null, 0];
-      return ui`<${Box} key=${key} height=${1}>
+      return ui`<${Card} key=${key} type="track" i=${idx} height=${1}>
         <${Marker} on=${on} />
         <${Box} width=${10} flexShrink=${0}>
           <${Text} color=${t.live ? 'green' : undefined} dimColor=${!t.live}> ${when}<//>
@@ -346,7 +374,7 @@ export function trackItems({ gfx, s, focus, active = true }) {
         <${Box} flexGrow=${1} flexShrink=${1}>
           <${Text} wrap="truncate-end">
             <${Text} inverse=${on}>${trackName(t)}<//>
-            <${Text} dimColor>${'  '}${t.ep?.name || t.alias} · ${fmtTime(t.offset)}<//>
+            <${Text} dimColor>${'  '}${link(t.path, t.ep?.name || t.alias)} · ${fmtTime(t.offset)}<//>
           <//>
         <//>
       <//>`;
@@ -477,6 +505,7 @@ const latestOf = (s, alias) =>
     .sort((a, b) => b.date - a.date);
 
 export function HostGrid({ gfx, s, focus, columns, height, active = true }) {
+  const act = useAct();
   const { shows, genres } = hostsView(s, buildProfile(s));
   const { tileRows, tileCols, per } = hostGrid(gfx, columns, height);
   const sel = shows[Math.min(focus, shows.length - 1)];
@@ -512,7 +541,7 @@ export function HostGrid({ gfx, s, focus, columns, height, active = true }) {
               },
               `host:${h.alias}`,
             );
-          return ui`<${Box} key=${h.alias} flexDirection="column" width=${tileCols}>
+          return ui`<${Card} key=${h.alias} type="host" i=${i} flexDirection="column" width=${tileCols}>
             <${Img} e=${e} cols=${tileCols} rows=${tileRows} />
             <${Text} wrap="truncate-end" inverse=${on} dimColor=${!on}>${h.name}<//>
           <//>`;
@@ -541,7 +570,7 @@ export function HostGrid({ gfx, s, focus, columns, height, active = true }) {
                 : s.done[ep.alias]
                   ? 'heard'
                   : '';
-          return ui`<${Box} key=${ep.alias} width=${cols + 12}>
+          return ui`<${Hit} key=${ep.alias} width=${cols + 12} on=${(e) => act({ type: 'url', path: ep.path }, e)}>
             <${Img} e=${e} cols=${cols} rows=${2} />
             <${Box} flexDirection="column" marginLeft=${1}>
               <${Text} dimColor>${fmtDate(ep.date).slice(0, 6)}<//>

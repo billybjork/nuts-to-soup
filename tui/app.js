@@ -15,8 +15,10 @@ import { buildProfile } from '../lib/rank.js';
 import { NTS } from '../lib/nts.js';
 import { ago, fmtDate, isPlaying, nowView, queueCards, queuedCount, hostsView } from '../lib/view.js';
 import { detect, Gfx, GfxProvider, useGfx } from './graphics.js';
-import { onKey, BUTTONS } from './keys.js';
+import { onKey, BUTTONS, MENU } from './keys.js';
+import { hookMouse, useWheel, Hit } from './mouse.js';
 import {
+  Act,
   Tabs,
   Now,
   List,
@@ -33,7 +35,7 @@ import {
 const ui = htm.bind(React.createElement);
 
 // Hosts without graphics: the list the TUI always had.
-function hostLines(s, focus, active) {
+function hostLines(s, focus, active, act) {
   const { shows, genres } = hostsView(s, buildProfile(s));
   const head = (text) => ({ key: text, el: ui`<${Text} key=${text} bold> ${text}<//>` });
   return [
@@ -41,8 +43,10 @@ function hostLines(s, focus, active) {
     ...shows.map((h, i) => ({
       key: h.alias,
       focusable: true,
-      el: ui`<${Text} key=${h.alias} wrap="truncate-end" inverse=${active && i === focus}>
-        ${active && i === focus ? '›' : ' '} ${h.name}<${Text} dimColor>${'  '}${fmtDate(h.last)}<//>
+      el: ui`<${Hit} key=${h.alias} on=${(e) => act({ type: 'host', i }, e)}>
+        <${Text} wrap="truncate-end" inverse=${active && i === focus}>
+          ${active && i === focus ? '›' : ' '} ${h.name}<${Text} dimColor>${'  '}${fmtDate(h.last)}<//>
+        <//>
       <//>`,
     })),
     head('Your sound'),
@@ -163,7 +167,7 @@ export function App({ initial }) {
   } else if (s && view === 'hosts') {
     if (grid) focusable = hostsView(s, buildProfile(s)).shows;
     else {
-      items = hostLines(s, focus, active);
+      items = hostLines(s, focus, active, (t, e) => act(t, e));
       focusable = items.filter((l) => l.focusable);
     }
   }
@@ -182,7 +186,12 @@ export function App({ initial }) {
   // A menu belongs to the card it opened on: it closes if the queue moves
   // that card away.
   const focusedKey = view === 'queue' ? cards[focus]?.key : null;
-  useEffect(() => setMenu(null), [focusedKey]);
+  const menuOn = useRef(null);
+  useEffect(() => {
+    if (menu == null) menuOn.current = null;
+    else if (menuOn.current == null) menuOn.current = focusedKey;
+    else if (menuOn.current !== focusedKey) setMenu(null);
+  }, [menu, focusedKey]);
 
   // Sends a command and reports how it went, as the panel does.
   async function run(msg) {
@@ -221,19 +230,27 @@ export function App({ initial }) {
     if (!isPlaying(s.now)) run({ type: 'toggle', play: true });
   });
 
-  // The focused thing's page on nts.live, in the browser.
-  function open() {
-    let url;
-    if (zone === 'transport') url = v && NTS + v.ep.path;
-    else if (view === 'queue') url = cards[focus] && NTS + cards[focus].ep.path;
-    else if (view === 'tracks') url = tracks[focus]?.track.path && NTS + tracks[focus].track.path;
-    else if (view === 'hosts') {
-      const h = grid ? focusable[focus] : hostsView(s, buildProfile(s)).shows[focus];
-      url = h && `${NTS}/shows/${h.alias}`;
+  // A page on nts.live for what was clicked or has focus, in the browser.
+  function urlFor(t) {
+    let path;
+    if (t.type === 'now' || t.type === 'button') path = v?.ep.path;
+    else if (t.type === 'card') path = cards[t.i]?.ep.path;
+    else if (t.type === 'track') path = tracks[t.i]?.track.path;
+    else if (t.type === 'url') path = t.path;
+    else if (t.type === 'host') {
+      const h = hostsView(s, buildProfile(s)).shows[t.i];
+      path = h && `/shows/${h.alias}`;
     }
-    if (!url) return;
-    execFile('open', [url], (error) => error && setToast(`Couldn't open ${url}`));
+    return path && NTS + path;
   }
+  function open(t) {
+    const url = urlFor(t);
+    if (url) execFile('open', [url], (error) => error && setToast(`Couldn't open ${url}`));
+  }
+  const focused = () =>
+    zone === 'transport'
+      ? { type: 'now' }
+      : { type: { queue: 'card', tracks: 'track', hosts: 'host' }[view], i: focus };
 
   function reorder(to) {
     if (to < 0 || to >= cards.length) return;
@@ -260,9 +277,14 @@ export function App({ initial }) {
     if (a.focus !== undefined) setFocus(a.focus);
     if (a.menu !== undefined) setMenu(a.menu);
     if (a.do === 'quit') return exit();
-    if (!s || !a.do) return;
-    const card = view === 'queue' && cards[focus];
-    switch (a.do) {
+    if (s && a.do) command(a.do, { to: a.to });
+  });
+
+  // Carries out a command from a key or a click, on item `at` (focus, unless
+  // a click says otherwise).
+  function command(what, { at = focus, to } = {}) {
+    const card = view === 'queue' && cards[at];
+    switch (what) {
       case 'toggle':
         return run({ type: 'toggle', play: !isPlaying(s.now) });
       case 'skip':
@@ -270,11 +292,11 @@ export function App({ initial }) {
       case 'next':
         return nextTrack();
       case 'open':
-        return open();
+        return open(focused());
       case 'dense':
         return gfx && setDense((d) => !d);
       case 'reorder':
-        return reorder(a.to);
+        return reorder(to);
       case 'top':
         return card && run({ type: 'top', alias: card.alias });
       case 'play':
@@ -282,12 +304,54 @@ export function App({ initial }) {
       case 'remove':
         return card && run({ type: 'remove', aliases: [card.alias] });
       case 'jump': {
-        const t = tracks[focus]?.track;
+        const t = tracks[at]?.track;
         if (!t) return;
         setSeek({ alias: t.alias, pos: t.offset, at: Date.now() });
         return run({ type: 'jump', alias: t.alias, path: t.path, offset: t.offset });
       }
     }
+  }
+
+  // Clicks. Option-click opens what was clicked on nts.live. Otherwise a
+  // click does what Enter would there; a track or host only gets focus first,
+  // since Enter there jumps or leaves for the browser.
+  function act(t, e) {
+    if (!s || !online) return;
+    if (e.alt) return open(t);
+    const again = zone === 'list' && focus === t.i;
+    switch (t.type) {
+      case 'button':
+        setZone('transport');
+        setButton(t.i);
+        setMenu(null);
+        return command(BUTTONS[t.i].id);
+      case 'tab':
+        setView(t.view);
+        setFocus(0);
+        setZone('list');
+        return setMenu(null);
+      case 'card':
+        setZone('list');
+        setFocus(t.i);
+        return setMenu(again && menu != null ? null : 0);
+      case 'menu':
+        setMenu(null);
+        return command(MENU[t.i].id);
+      case 'track':
+      case 'host':
+        setZone('list');
+        setFocus(t.i);
+        setMenu(null);
+        if (again) return t.type === 'track' ? command('jump', { at: t.i }) : open(t);
+    }
+  }
+
+  // The wheel moves focus through the list, a row of tiles at a time.
+  useWheel((e) => {
+    if (!s || !n) return;
+    setMenu(null);
+    setZone('list');
+    if (zone === 'list') setFocus((f) => Math.max(0, Math.min(n - 1, f + e.wheel * (grid ? grid.per : 1))));
   });
 
   const empty = {
@@ -313,7 +377,7 @@ export function App({ initial }) {
       ${side || sideT}
     <//>`;
   }
-  return ui`<${Box} flexDirection="column" width=${columns} height=${rows}>
+  return ui`<${Act.Provider} value=${act}><${Box} flexDirection="column" width=${columns} height=${rows}>
     <${Tabs} view=${view} count=${s ? queuedCount(s) : 0} />
     <${Text}> <//>
     <${Now} gfx=${gfx} s=${s} v=${v} width=${columns} transport=${{ button, active: !active }} />
@@ -324,7 +388,7 @@ export function App({ initial }) {
         ${online ? toast || (active ? ' ' : BUTTONS[button].label) : 'Chrome is closed. Waiting for it to start. Space starts it, q quits.'}
       <//>
     <//>
-  <//>`;
+  <//><//>`;
 }
 
 export async function runTui() {
@@ -340,6 +404,7 @@ export async function runTui() {
   // Ink asks the terminal about the kitty keyboard protocol before it turns
   // off echo, so the reply would land on screen as text. Turn it off first.
   process.stdin.setRawMode(true);
+  const unmouse = hookMouse();
   const app = render(ui`<${GfxProvider} gfx=${gfx}><${App} initial=${client} /><//>`, {
     alternateScreen: true,
     // Rewrites only the lines that changed: the clock ticking doesn't redraw
@@ -351,6 +416,7 @@ export async function runTui() {
   try {
     await app.waitUntilExit();
   } finally {
+    unmouse();
     gfx?.dispose();
   }
 }
